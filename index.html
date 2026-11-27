@@ -708,6 +708,15 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
     max-width: 340px;
   }
   .modal-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
+  /* V5.25: Drive check screen */
+  #modal-drive-check .modal { max-height: 90vh; display: flex; flex-direction: column; }
+  #modal-drive-check .dc-list { overflow-y: auto; min-height: 0; }
+  .dc-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; font-size: 13px; }
+  .dc-row span { color: var(--text2); }
+  .dc-row.dc-muted { opacity: 0.55; }
+  .dc-row.dc-bad { border: 2px solid var(--red); }
+  .dc-file { width: 100%; font-size: 11px; color: var(--text2); word-break: break-all; }
+  .dc-warn { width: 100%; color: var(--red); font-weight: 700; font-size: 12px; }
   .modal-sub { font-size: 12px; color: var(--text2); margin-bottom: 16px; }
   .modal input {
     width: 100%;
@@ -825,10 +834,8 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
   <p class="section-title" style="margin-top:16px">Імпорт</p>
   <div class="card">
     <div style="display:flex;gap:8px">
-      <button class="btn btn-primary" style="flex:1;padding:12px 8px" onclick="drivePickFile()">📥 Google Drive</button>
-      <button class="btn btn-primary" style="flex:1;padding:12px 8px" onclick="document.getElementById('csv-input').click()">📂 З телефону</button>
+      <button class="btn btn-primary" style="flex:1;padding:12px 8px" onclick="drivePickFile()">📥 Завантажити реєстри з Drive</button>
     </div>
-    <input type="file" id="csv-input" accept=".xlsx,.xls,.csv" multiple style="display:none" onchange="handleFiles(this.files)">
     <div class="imported-list" id="imported-list"></div>
   </div>
 
@@ -985,7 +992,14 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
 <div id="page-settings" class="page">
 <div class="container">
 
-  <p class="section-title">Склади</p>
+  <p class="section-title">Ручний імпорт реєстру</p>
+  <div class="card">
+    <p style="font-size:12px;color:var(--text2);margin-bottom:10px">Тільки якщо Drive недоступний. Склад визначається з вмісту файлу (код у шапці реєстру), назва файлу не важлива. Реєстр складу замінюється.</p>
+    <button class="btn btn-secondary btn-full" onclick="document.getElementById('csv-input').click()">📂 Файл з телефону</button>
+    <input type="file" id="csv-input" accept=".xlsx,.xls,.csv" multiple style="display:none" onchange="handleFiles(this.files)">
+  </div>
+
+  <p class="section-title" style="margin-top:16px">Склади</p>
   <div class="card">
     <div class="warehouses-list" id="warehouses-list"></div>
     <div style="display:flex;gap:8px;margin-top:10px">
@@ -1262,7 +1276,19 @@ const LS = {
   del: k => localStorage.removeItem(k)
 };
 
-const APP_VERSION = 'V5.24';
+const APP_VERSION = 'V5.25';
+
+// V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
+const DEFAULT_WAREHOUSES = [
+  { id:'kyiv1', name:'Київ1', type:'normal' },
+  { id:'center', name:'Центр', type:'center' },
+  { id:'lviv1', name:'Львів1', type:'normal' },
+  { id:'lviv2', name:'Львів2', type:'normal' },
+  { id:'rivne', name:'Рівне', type:'normal' },
+  { id:'mukachevo', name:'Мукачево', type:'normal' },
+  { id:'khust', name:'Хуст', type:'normal' },
+];
+const WH_CODES = { 'ЦЕНТР':'center', 'КИЕВ1':'kyiv1', 'ЛЬВОВ1':'lviv1', 'ЛЬВОВ2':'lviv2', 'РОВНО2':'rivne', 'МКЧ1':'mukachevo', 'ХУСТ1':'khust' };
 
 let state = {
   registry: {}, // { warehouse: [ {order_number, client_name, expected_places} ] }
@@ -1279,14 +1305,9 @@ let state = {
 function loadState() {
   state.registry = LS.get('registry') || {};
   state.scans = LS.get('scans') || [];
-  state.warehouses = LS.get('warehouses') || [
-    { id:'kyiv1', name:'Київ1', type:'normal' },
-    { id:'center', name:'Центр', type:'center' },
-    { id:'lviv1', name:'Львів1', type:'normal' },
-    { id:'lviv2', name:'Львів2', type:'normal' },
-    { id:'rivne', name:'Рівне', type:'normal' },
-    { id:'mukachevo', name:'Мукачево', type:'normal' },
-  ];
+  state.warehouses = LS.get('warehouses') || DEFAULT_WAREHOUSES.map(w => ({ ...w }));
+  // V5.25: warehouses added later (e.g. Хуст) appear on phones that already have a saved list
+  DEFAULT_WAREHOUSES.forEach(d => { if (!state.warehouses.find(w => w.id === d.id)) state.warehouses.push({ ...d }); });
   state.twoAddr = LS.get('twoAddr') || [];
   state.registryDates = LS.get('registryDates') || {};
   state.clientBook = LS.get('clientBook') || [];
@@ -1362,7 +1383,7 @@ function onDrop(e) {
 function handleFiles(files) {
   Array.from(files).forEach(f => {
     const n = f.name.toLowerCase();
-    if (n.endsWith('.xlsx') || n.endsWith('.xls')) importExcel(f, null);
+    if (n.endsWith('.xlsx') || n.endsWith('.xls')) importExcel(f);
     else if (n.endsWith('.csv')) {
       const r = new FileReader();
       r.onload = e => { const buf = e.target.result; askWarehouse(f.name).then(w => { if (w) importCSVBuffer(buf, w, f.name); }); };
@@ -1380,7 +1401,20 @@ function normWhName(s) {
   WH_ALIASES.forEach(([re, to]) => v = v.replace(re, to));
   return v;
 }
+// V5.25: Latin look-alikes → Cyrillic, so "PОВНО2" typed with a Latin P still matches
+function normWhCode(s) {
+  const lat = { A:'А', B:'В', C:'С', E:'Е', H:'Н', I:'І', K:'К', M:'М', O:'О', P:'Р', T:'Т', X:'Х' };
+  return String(s || '').toUpperCase().replace(/\s+/g, '').replace(/[ABCEHIKMOPTX]/g, ch => lat[ch]);
+}
 function detectWarehouseFromRows(rows) {
+  // 1) exact NAV warehouse code (row 8 of the registry: ЦЕНТР, РОВНО2, МКЧ1 ...)
+  for (let i = 0; i < Math.min(rows.length, 15); i++) {
+    for (const cell of rows[i] || []) {
+      const id = WH_CODES[normWhCode(cell)];
+      if (id && state.warehouses.find(w => w.id === id)) return id;
+    }
+  }
+  // 2) old rule: a cell equal to the warehouse name (for warehouses added by hand)
   const names = state.warehouses.map(w => ({ id: w.id, n: normWhName(w.name) }));
   for (let i = 0; i < Math.min(rows.length, 15); i++) {
     for (const cell of rows[i] || []) {
@@ -1419,16 +1453,27 @@ function askWarehouse(filename) {
 }
 
 // ---- EXCEL import ----
-function importExcel(file, whId) {
+// V5.25: the warehouse is taken ONLY from the file content (row 8); the file name no longer matters.
+// If the content has no known code, the user is asked.
+function importExcel(file) {
   const reader = new FileReader();
   reader.onload = e => {
     try {
-      const wb = XLSX.read(e.target.result, { type: 'array' });
+      const reg = parseRegistryBuffer(e.target.result);
+      if (reg.error) { toast('❌ ' + reg.error + ': ' + file.name); return; }
+      if (reg.whId) applyRecords(reg.records, reg.whId, file.name, reg.fileDate);
+      else askWarehouse(file.name).then(w => { if (w) applyRecords(reg.records, w, file.name, reg.fileDate); else toast('⚠️ Скасовано: ' + file.name); });
+    } catch (err) { toast('❌ Помилка Excel: ' + err.message); console.error(err); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+// Excel buffer → { records, whId (from content or null), fileDate } or { error }
+function parseRegistryBuffer(buf) {
+      const wb = XLSX.read(buf, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-
-      // Warehouse from the registry header (e.g. "КИЕВ1", "ЦЕНТР"); falls back to whId, else asks
-      let detectedWh = detectWarehouseFromRows(rows) || whId;
+      const detectedWh = detectWarehouseFromRows(rows);
 
       let colOrder = -1, colClient = -1, colPlaces = -1, colDelivery = -1, colAddress = -1, colSI = -1, startIdx = -1;
 
@@ -1471,7 +1516,7 @@ function importExcel(file, whId) {
         }
       }
 
-      if (startIdx < 0) { toast('❌ Не вдалось розпізнати структуру: ' + file.name); return; }
+      if (startIdx < 0) return { error: 'Не вдалось розпізнати структуру' };
 
       // Auto-detect SI column: scan first data rows for ^SI\d{8,}$ value
       if (colSI < 0) {
@@ -1511,11 +1556,8 @@ function importExcel(file, whId) {
           break;
         }
       }
-      if (detectedWh) applyRecords(records, detectedWh, file.name, fileDate);
-      else askWarehouse(file.name).then(w => { if (w) applyRecords(records, w, file.name, fileDate); else toast('⚠️ Скасовано: ' + file.name); });
-    } catch (err) { toast('❌ Помилка Excel: ' + err.message); console.error(err); }
-  };
-  reader.readAsArrayBuffer(file);
+      if (!records.length) return { error: 'Не знайдено записів' };
+      return { records, whId: detectedWh, fileDate };
 }
 
 // ---- CP1251 decoder ----
@@ -1602,10 +1644,16 @@ function fmtOrder(ord) {
   return ord.slice(0, -4) + ' ' + ord.slice(-4);
 }
 
-function applyRecords(records, whId, filename, fileDate) {
+// V5.25: a new registry REPLACES the warehouse's registry (it used to be appended to it).
+// Scans are not touched. opts.silent → no toast (Drive batch shows one summary).
+function applyRecords(records, whId, filename, fileDate, opts) {
+  opts = opts || {};
   if (!records.length) { toast('⚠️ Не знайдено записів: ' + filename); return; }
-  if (!state.registry[whId]) state.registry[whId] = [];
-  const existing = new Set(state.registry[whId].map(r => r.order_number));
+  const replaced = (state.registry[whId] || []).length > 0;
+  state.registry[whId] = [];
+  state.invoices[whId] = [];
+  if (!fileDate) delete state.registryDates[whId];
+  const existing = new Set();
   let added = 0;
   records.forEach(r => {
     if (!existing.has(r.order_number)) { state.registry[whId].push(r); added++; existing.add(r.order_number); }
@@ -1629,7 +1677,8 @@ function applyRecords(records, whId, filename, fileDate) {
   saveState(); updateImportStats(); renderImportedList(); checkDateConsistency();
   const whName = getWhName(whId);
   const places = records.reduce((s,r) => s + (r.expected_places||0), 0);
-  let tMsg = `✅ ${whName}: ${added} замовлень, ${places} місць`;
+  if (opts.silent) return { added, places };
+  let tMsg = `✅ ${whName}${replaced ? ' (замінено)' : ''}: ${added} замовлень, ${places} місць`;
   if (invAdded > 0) tMsg += `, ${invAdded} накладних`;
   if (fileDate) tMsg += ` (${fileDate})`;
   toast(tMsg);
@@ -3417,15 +3466,6 @@ function clearSessionNow() {
 const GDRIVE_FOLDER_ID = '1Tvbd8H30AIAIxnSOcLdhqLJxNfhmZ7oi';
 const GDRIVE_API_KEY = 'AIzaSyCJ-zzEk3tgRls-nv0M82730CRcYHUO9z8';
 
-// Static file mapping: warehouse id -> filename on Drive
-const DRIVE_FILE_MAP = {
-  'kyiv1':     'Київ1.xlsx',
-  'center':    'Центр.xlsx',
-  'lviv1':     'Львів1.xlsx',
-  'lviv2':     'Львів2.xlsx',
-  'rivne':     'Рівне.xlsx',
-  'mukachevo': 'Мукачево.xlsx',
-};
 
 async function findDriveFileId(filename) {
   const url = 'https://www.googleapis.com/drive/v3/files'
@@ -3445,32 +3485,126 @@ async function downloadDriveFileById(fileId, mimeType) {
   return r.arrayBuffer();
 }
 
+// V5.25: take EVERY registry file from the Drive folder, whatever its name.
+// The warehouse is read from the file content (row 8), then a check screen is shown before import.
+async function listDriveFolder() {
+  const url = 'https://www.googleapis.com/drive/v3/files'
+    + '?q=' + encodeURIComponent('"' + GDRIVE_FOLDER_ID + '" in parents and trashed=false')
+    + '&fields=files(id,name,mimeType,modifiedTime)&pageSize=200'
+    + '&key=' + GDRIVE_API_KEY;
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const data = await r.json();
+  return data.files || [];
+}
+const GSHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+async function downloadDriveAny(f) {
+  // A file that Drive converted into a Google Sheet is exported back to xlsx
+  if (f.mimeType === GSHEET_MIME) {
+    const url = 'https://www.googleapis.com/drive/v3/files/' + f.id + '/export?mimeType=' + encodeURIComponent(XLSX_MIME) + '&key=' + GDRIVE_API_KEY;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.arrayBuffer();
+  }
+  return downloadDriveFileById(f.id, f.mimeType);
+}
+function isClientBookName(name) { return /кл[іи][єе]нт/i.test(String(name || '')); }
+function dmyKey(d) { const p = String(d || '').split('.'); return p.length === 3 ? p[2] + p[1] + p[0] : ''; }
+function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
+
+let driveBusy = false;
 async function drivePickFile() {
-  // Download all warehouse files automatically
-  const warehouses = state.warehouses.filter(w => DRIVE_FILE_MAP[w.id]);
-  if (!warehouses.length) { toast('⚠️ Немає складів з файлами Drive'); return; }
+  if (driveBusy) return;
+  if (!navigator.onLine) { toast('⚠️ Немає інтернету'); return; }
+  driveBusy = true;
+  toast('⏳ Завантажую реєстри з Drive...');
+  try {
+    let files;
+    try { files = await listDriveFolder(); }
+    catch (e) { console.warn('Drive list failed', e); toast('❌ Не вдалось відкрити папку Drive (' + e.message + ')'); return; }
 
-  toast('⏳ Завантажую файли з Drive...');
-  let loaded = 0, notFound = 0;
+    const candidates = files.filter(f => !isClientBookName(f.name)
+      && (f.mimeType === GSHEET_MIME || f.mimeType === XLSX_MIME || /\.xlsx?$/i.test(f.name)));
+    if (!candidates.length) { toast('⚠️ У папці Drive немає реєстрів'); return; }
 
-  for (const wh of warehouses) {
-    const filename = DRIVE_FILE_MAP[wh.id];
-    try {
-      const fileInfo = await findDriveFileId(filename);
-      if (!fileInfo) { notFound++; continue; }
-      const buf = await downloadDriveFileById(fileInfo.id, fileInfo.mimeType);
-      const file = new File([buf], filename);
-      importExcel(file, wh.id);
-      loaded++;
-    } catch(e) {
-      console.warn('Drive: не вдалось завантажити ' + filename, e);
-      notFound++;
+    const items = [];
+    for (const f of candidates) {
+      const it = { fileName: f.name, modified: f.modifiedTime || '' };
+      try {
+        const reg = parseRegistryBuffer(await downloadDriveAny(f));
+        if (reg.error) it.error = reg.error;
+        else Object.assign(it, reg);
+      } catch (e) {
+        console.warn('Drive: не вдалось прочитати ' + f.name, e);
+        it.error = 'Не вдалось завантажити';
+      }
+      items.push(it);
     }
+    showDriveCheck(items);
+  } finally {
+    driveBusy = false;
   }
+}
 
-  if (loaded === 0 && notFound > 0) {
-    toast('⚠️ Файли не знайдено в папці Drive');
-  }
+// Check screen: one line per warehouse + files that could not be used. Nothing is imported until "Підтвердити".
+function showDriveCheck(items) {
+  const exp = expectedRegistryDate();
+  const plan = [];   // [{ wh, item }] — what will be imported
+  const lines = [];
+  let problems = 0;
+
+  state.warehouses.forEach(w => {
+    const mine = items.filter(it => !it.error && it.whId === w.id)
+      .sort((a, b) => (dmyKey(b.fileDate) + b.modified).localeCompare(dmyKey(a.fileDate) + a.modified));
+    if (!mine.length) {
+      lines.push(`<div class="dc-row dc-muted"><b>${escHtml(w.name)}</b><span>файлу немає</span></div>`);
+      return;
+    }
+    const it = mine[0];
+    plan.push({ wh: w.id, item: it });
+    const orders = new Set(it.records.map(r => r.order_number));
+    const places = it.records.filter((r, i, a) => a.findIndex(x => x.order_number === r.order_number) === i)
+      .reduce((s, r) => s + (r.expected_places || 0), 0);
+    const warns = [];
+    if (!it.fileDate) warns.push('дата невідома');
+    else if (it.fileDate !== exp) warns.push('реєстр за ' + it.fileDate.slice(0, 5) + ', потрібен за ' + exp.slice(0, 5));
+    if (mine.length > 1) warns.push('файлів цього складу: ' + mine.length + ' — взято новіший');
+    if (warns.length) problems++;
+    lines.push(`<div class="dc-row${warns.length ? ' dc-bad' : ''}">`
+      + `<b>${escHtml(w.name)}</b><span>${orders.size} зам. · ${places} місць · ${escHtml((it.fileDate || '?').slice(0, 5))}</span>`
+      + `<div class="dc-file">${escHtml(it.fileName)}</div>`
+      + warns.map(t => `<div class="dc-warn">⚠ ${escHtml(t)}</div>`).join('')
+      + `</div>`);
+  });
+
+  items.filter(it => it.error || !it.whId).forEach(it => {
+    problems++;
+    lines.push(`<div class="dc-row dc-bad"><b>${escHtml(it.fileName)}</b>`
+      + `<div class="dc-warn">✕ ${escHtml(it.error || 'склад не розпізнано — файл пропущено')}</div></div>`);
+  });
+
+  let m = document.getElementById('modal-drive-check');
+  if (!m) { m = document.createElement('div'); m.id = 'modal-drive-check'; m.className = 'modal-overlay'; document.body.appendChild(m); }
+  m.innerHTML = '<div class="modal"><div class="modal-title">Перевірка реєстрів</div>'
+    + '<div class="modal-sub">Потрібні реєстри за <b>' + exp.slice(0, 5) + '</b>'
+    + (problems ? ' · <span style="color:var(--red);font-weight:700">є проблеми: ' + problems + '</span>' : '') + '</div>'
+    + '<div class="dc-list">' + lines.join('') + '</div>'
+    + '<div style="display:flex;gap:8px;margin-top:12px">'
+    + '<button class="btn btn-secondary" style="flex:1" id="dc-cancel">Скасувати</button>'
+    + '<button class="btn btn-primary" style="flex:2" id="dc-ok"' + (plan.length ? '' : ' disabled') + '>Підтвердити (' + plan.length + ')</button>'
+    + '</div></div>';
+  m.querySelector('#dc-cancel').onclick = () => { m.classList.remove('show'); toast('Імпорт скасовано'); };
+  m.querySelector('#dc-ok').onclick = () => {
+    m.classList.remove('show');
+    let orders = 0, places = 0;
+    plan.forEach(p => {
+      const r = applyRecords(p.item.records, p.wh, p.item.fileName, p.item.fileDate, { silent: true });
+      if (r) { orders += r.added; places += r.places; }
+    });
+    toast('✅ Завантажено складів: ' + plan.length + ' · ' + orders + ' замовлень');
+  };
+  m.classList.add('show');
 }
 
 function showDrivePasteModal(wh) {
