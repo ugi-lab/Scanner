@@ -1276,7 +1276,17 @@ const LS = {
   del: k => localStorage.removeItem(k)
 };
 
-const APP_VERSION = 'V5.25';
+// ==================== НАЛАШТУВАННЯ АКАУНТІВ ====================
+// Усе, що прив'язане до акаунтів (Google, Telegram), — тільки тут.
+// Для переходу на робочі акаунти достатньо замінити ці значення.
+const GDRIVE_FOLDER_ID = '1Tvbd8H30AIAIxnSOcLdhqLJxNfhmZ7oi';            // папка «Сканер» на Google Drive
+const GDRIVE_API_KEY   = 'AIzaSyCJ-zzEk3tgRls-nv0M82730CRcYHUO9z8';      // ключ Google API (читання папки)
+const TG_TOKEN         = '8692620167:AAHZH-a3QoMDT-pjqQGPYabf7H5Cr99mxyQ'; // Telegram-бот
+const TG_CHAT_ID       = '-5114948003';                                // група для звітів
+const EARLY_SHEET_URL  = 'https://script.google.com/macros/s/AKfycbxbKlQoflWjK-w0ydex5MYaOl1yus6JZ9BXVBOOxyNd3Oanl7tu7sa6Ihjo2dd8fu4kUQ/exec'; // Google Таблиця «Отримано раніше» (Apps Script)
+// ================================================================
+
+const APP_VERSION = 'V5.27';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1461,8 +1471,8 @@ function importExcel(file) {
     try {
       const reg = parseRegistryBuffer(e.target.result);
       if (reg.error) { toast('❌ ' + reg.error + ': ' + file.name); return; }
-      if (reg.whId) applyRecords(reg.records, reg.whId, file.name, reg.fileDate);
-      else askWarehouse(file.name).then(w => { if (w) applyRecords(reg.records, w, file.name, reg.fileDate); else toast('⚠️ Скасовано: ' + file.name); });
+      if (reg.whId) { applyRecords(reg.records, reg.whId, file.name, reg.fileDate); earlySync(); }
+      else askWarehouse(file.name).then(w => { if (w) { applyRecords(reg.records, w, file.name, reg.fileDate); earlySync(); } else toast('⚠️ Скасовано: ' + file.name); });
     } catch (err) { toast('❌ Помилка Excel: ' + err.message); console.error(err); }
   };
   reader.readAsArrayBuffer(file);
@@ -2908,7 +2918,7 @@ function renderClients() {
     return `<div class="client-row ${cls}">
       <div class="client-row-info">
         <div class="client-row-name">${c.client_name}${twoAddr ? '<span class="two-addr-badge">2 адр.</span>' : ''}</div>
-        <div class="client-row-order">${fmtOrder(c.order_number)} · ${getWhName(c.warehouse)}</div>
+        <div class="client-row-order">${fmtOrder(c.order_number)} · ${getWhName(c.warehouse)}${earlyLabel(c.order_number) ? ' · ' + earlyLabel(c.order_number) : ''}</div>
       </div>
       <div class="client-row-count">${fact}/${exp || '?'}</div>
     </div>`;
@@ -2979,7 +2989,7 @@ function renderReportTable() {
     else if (fact === 0) { statusCls = 'status-under'; statusTxt = 'Недостача'; }
     else if (!isCenter && exp > 0 && fact < exp) { statusCls = 'status-under'; statusTxt = 'Недостача'; }
     else if (!isCenter && exp > 0 && fact > exp) { statusCls = 'status-over'; statusTxt = 'Надлишок'; }
-    else { statusCls = 'status-ok'; statusTxt = 'OK'; }
+    else { statusCls = 'status-ok'; statusTxt = earlyLabel(ord) || 'OK'; }
 
     const clientName = reg?.client_name || scan.client_name || '—';
     const twoAddr = state.twoAddr.some(n => clientName.toLowerCase().includes(n.toLowerCase()));
@@ -3034,7 +3044,7 @@ function buildReportSheet(whName, date, regDate, rows, scanMap, allOrders, isCen
     else if (fact === 0) status = 'Недостача';
     else if (!isCenter && exp > 0 && fact < exp) status = 'Недостача';
     else if (!isCenter && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = 'OK';
+    else status = earlyLabel(ord) || 'OK';
     items.push({ client: reportClientName(reg?.client_name || scan.client_name), ord: fmtOrder(ord), exp, fact, status, inReg: !!reg });
   });
   const ws = renderReportSheet({ whName, date, regDate, orders: allOrders.size, totalExp, totalFact }, items);
@@ -3057,8 +3067,9 @@ function renderReportSheet(meta, items) {
   const order = list => list.filter(i => i.inReg).concat(list.filter(i => !i.inReg));
   const balance = [], minusOnly = [], plusOnly = [], okRows = [];
   all.forEach(g => {
-    const prob = order(g.items.filter(i => i.status !== 'OK'));
-    g.items.filter(i => i.status === 'OK').forEach(i => okRows.push(i));
+    const isOk = i => i.status === 'OK' || /^Отримано /.test(i.status);   // V5.26: early parcels are fine
+    const prob = order(g.items.filter(i => !isOk(i)));
+    g.items.filter(isOk).forEach(i => okRows.push(i));
     if (!prob.length) return;
     const m = prob.some(isMinus), p = prob.some(isPlus);
     if (m && p) {
@@ -3169,7 +3180,7 @@ function exportXLSX() {
       if (s.paCode) place = s.paCode;
       else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+)-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
       else if (s.place) place = s.place + '/' + (s.total || '?');
-      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Склад': getWhName(s.warehouse), 'Вручну': s.manual ? 'Так' : '', 'Зміни': scanEditsText(s) };
+      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Склад': getWhName(s.warehouse), 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
     });
     const wsLog = XLSX.utils.json_to_sheet(scanRows);
     wsLog['!cols'] = [{ wch: 20 }, { wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 14 }, { wch: 8 }, { wch: 40 }];
@@ -3219,7 +3230,7 @@ function printReport() {
     else if (fact === 0) status = 'Недостача';
     else if (!isCenterX && exp > 0 && fact < exp) status = 'Недостача';
     else if (!isCenterX && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = 'OK';
+    else status = earlyLabel(ord) || 'OK';
 
     const notes = [];
     const clientName = reg?.client_name || scan.client_name || '';
@@ -3264,7 +3275,7 @@ function printReport() {
     didParseCell: function(data) {
       if (data.section === 'body' && data.column.index === 4) {
         const v = data.cell.raw;
-        if (v === 'OK') data.cell.styles.textColor = [0, 150, 80];
+        if (v === 'OK' || /^Отримано /.test(v)) data.cell.styles.textColor = [0, 150, 80];
         else if (v === 'Надлишок') data.cell.styles.textColor = [200, 50, 50];
         else if (v === 'Недостача') data.cell.styles.textColor = [200, 120, 0];
         else if (v === 'Поза реєстром') data.cell.styles.textColor = [200, 50, 50];
@@ -3463,8 +3474,7 @@ function clearSessionNow() {
 
 
 // ======================== GOOGLE DRIVE ========================
-const GDRIVE_FOLDER_ID = '1Tvbd8H30AIAIxnSOcLdhqLJxNfhmZ7oi';
-const GDRIVE_API_KEY = 'AIzaSyCJ-zzEk3tgRls-nv0M82730CRcYHUO9z8';
+// GDRIVE_FOLDER_ID, GDRIVE_API_KEY — у блоці «НАЛАШТУВАННЯ АКАУНТІВ» на початку
 
 
 async function findDriveFileId(filename) {
@@ -3603,6 +3613,7 @@ function showDriveCheck(items) {
       if (r) { orders += r.added; places += r.places; }
     });
     toast('✅ Завантажено складів: ' + plan.length + ' · ' + orders + ' замовлень');
+    earlySync();   // V5.26
   };
   m.classList.add('show');
 }
@@ -3807,7 +3818,7 @@ async function exportToDrive() {
     else if (fact === 0) status = 'Недостача';
     else if (!isCenterD && exp > 0 && fact < exp) status = 'Недостача';
     else if (!isCenterD && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = 'OK';
+    else status = earlyLabel(ord) || 'OK';
     dataRows.push({ 'Клієнт': reg?.client_name || scan.client_name || '—', '№ замовлення': fmtOrder(ord), 'Очікується': exp || '', 'Факт': fact, 'Статус': status });
   });
 
@@ -3985,9 +3996,91 @@ function selectClientFromBook(c) {
   showModalSelected(c);
 }
 
+// ======================== ОТРИМАНО РАНІШЕ (V5.26) ========================
+// A parcel can arrive a day or two before its registry. The worker sees nothing of this:
+//  • evening, with the Telegram report: off-registry parcels go to the Google Sheet «Отримано раніше»;
+//  • morning, after registries are loaded: sheet rows found in the new registries are counted as
+//    received ("Отримано 26.11") and closed in the sheet.
+// Without internet nothing breaks: unsent rows wait in a local outbox and go out next time.
+function earlyLabel(ord) {
+  const s = state.scans.find(x => x.order_number === ord && x.early);
+  return s ? 'Отримано ' + s.early.slice(0, 5) : '';
+}
+async function earlyPost(body) {
+  const r = await fetch(EARLY_SHEET_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+  const d = await r.json();
+  if (!d.ok) throw new Error(d.error || 'sheet error');
+  return d;
+}
+// Outbox: { key: row } — rows that still have to reach the sheet
+async function earlyOutboxFlush() {
+  const box = LS.get('earlyOutbox') || {};
+  const rows = Object.values(box);
+  if (!rows.length || !navigator.onLine) return;
+  try {
+    await earlyPost({ action: 'add', rows });
+    const now = LS.get('earlyOutbox') || {};
+    rows.forEach(r => { if (now[r.key] === undefined || JSON.stringify(now[r.key]) === JSON.stringify(r)) delete now[r.key]; });
+    LS.set('earlyOutbox', now);
+  } catch (e) {
+    console.warn('Early sheet: outbox not sent', e);
+  }
+}
+// Evening: collect the off-registry parcels and send them (called from exportToTelegram)
+async function earlyUpload() {
+  if (!EARLY_SHEET_URL) return;
+  const groups = {};
+  state.scans.forEach(s => {
+    if (s.early || findInRegistry(s.order_number)) return;
+    const date = fmtDMY(new Date(s.timestamp));
+    const key = date + '|' + s.order_number;
+    if (!groups[key]) groups[key] = { key, date, order: s.order_number, wh: getWhName(s.warehouse), client: reportClientName(s.client_name), data: [] };
+    groups[key].data.push({ place: s.place || null, total: s.total || null, rawQR: s.rawQR || '', paCode: s.paCode || '' });
+  });
+  const box = LS.get('earlyOutbox') || {};
+  Object.values(groups).forEach(g => { g.places = g.data.length; box[g.key] = g; });
+  LS.set('earlyOutbox', box);
+  await earlyOutboxFlush();
+}
+// Morning: after registries are loaded, count early parcels as received
+let earlySyncBusy = false;
+async function earlySync() {
+  if (!EARLY_SHEET_URL || earlySyncBusy || !navigator.onLine) return;
+  earlySyncBusy = true;
+  try {
+    await earlyOutboxFlush();
+    const r = await fetch(EARLY_SHEET_URL);
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'sheet error');
+    const close = {};   // regDate -> [keys]
+    let added = 0;
+    (d.rows || []).forEach(row => {
+      const reg = findInRegistry(row.order);
+      if (!reg) return;
+      const regDate = state.registryDates[reg.warehouse] || '';
+      if (regDate && dmyKey(regDate) < dmyKey(row.date)) return;   // registry is older than the parcel
+      if (!state.scans.some(x => x.order_number === row.order && x.early)) {
+        const data = (row.data && row.data.length) ? row.data : Array.from({ length: row.places || 1 }, () => ({}));
+        data.forEach(p => {
+          state.scans.push({ order_number: row.order, client_name: reg.client_name, warehouse: reg.warehouse,
+            place: p.place || null, total: p.total || reg.expected_places || null, manual: false, expected: reg.expected_places,
+            rawQR: p.rawQR || '', paCode: p.paCode || '', early: row.date, timestamp: Date.now() });
+          added++;
+        });
+      }
+      (close[regDate] = close[regDate] || []).push(row.key);
+    });
+    if (added) { saveState(); updateImportStats(); if (currentPage === 'clients') renderClients(); if (currentPage === 'report') renderReport(); }
+    for (const [regDate, keys] of Object.entries(close)) await earlyPost({ action: 'close', keys, regDate });
+  } catch (e) {
+    console.warn('Early sheet sync failed', e);
+  } finally {
+    earlySyncBusy = false;
+  }
+}
+
 // ======================== TELEGRAM ========================
-const TG_TOKEN = '8692620167:AAHZH-a3QoMDT-pjqQGPYabf7H5Cr99mxyQ';
-const TG_CHAT_ID = '-5114948003';
+// TG_TOKEN, TG_CHAT_ID — у блоці «НАЛАШТУВАННЯ АКАУНТІВ» на початку
 
 async function sendToTelegram(blob, filename, caption) {
   const form = new FormData();
@@ -4026,7 +4119,7 @@ function buildReportBlob(whId) {
       if (s.paCode) place = s.paCode;
       else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+)-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
       else if (s.place) place = s.place + '/' + (s.total || '?');
-      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': scanEditsText(s) };
+      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
     });
     const wsLog = XLSX.utils.json_to_sheet(scanRows);
     wsLog['!cols'] = [{ wch: 20 }, { wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 8 }, { wch: 40 }];
@@ -4047,7 +4140,7 @@ function buildNotificationBlob() {
   const date = new Date().toLocaleDateString('uk-UA');
 
   // Only clients with УЖГОРОД СКЛАД AND at least one scanned order
-  const scannedOrders = new Set(state.scans.map(s => s.order_number));
+  const scannedOrders = new Set(state.scans.filter(s => !s.early).map(s => s.order_number));   // V5.26: early parcels were already handed over
   const clientSet = new Set();
 
   Object.values(state.registry).forEach(rows => {
@@ -4101,6 +4194,7 @@ async function exportToTelegram() {
     }
   }
   if (sent > 0 && !errors) markTelegramSent();
+  await earlyUpload();   // V5.26: off-registry parcels → «Отримано раніше»
 
   // Send notification list
   const notif = buildNotificationBlob();
