@@ -1286,7 +1286,7 @@ const TG_CHAT_ID       = '-5114948003';                                // гру
 const EARLY_SHEET_URL  = 'https://script.google.com/macros/s/AKfycbxbKlQoflWjK-w0ydex5MYaOl1yus6JZ9BXVBOOxyNd3Oanl7tu7sa6Ihjo2dd8fu4kUQ/exec'; // Google Таблиця «Отримано раніше» (Apps Script)
 // ================================================================
 
-const APP_VERSION = 'V5.28';
+const APP_VERSION = 'V5.29';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -4038,14 +4038,26 @@ async function earlyOutboxFlush() {
   }
 }
 // Evening: collect the off-registry parcels and send them (called from exportToTelegram)
+// V5.29: a client who has a shortage in the registry → his off-registry boxes most likely ARE that order
+// under old numbers (orders merged in NAV). Such rows go to the sheet as «вирівнювання», not «очікує».
+function clientsWithShortage() {
+  const norm = n => String(n || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const set = new Set();
+  Object.values(state.registry).forEach(rows => rows.forEach(r => {
+    if ((r.expected_places || 0) > getScanCount(r.order_number)) set.add(norm(r.client_name));
+  }));
+  return { has: name => set.has(norm(name)) };
+}
 async function earlyUpload() {
   if (!EARLY_SHEET_URL) return;
+  const short = clientsWithShortage();
   const groups = {};
   state.scans.forEach(s => {
     if (s.early || findInRegistry(s.order_number)) return;
     const date = fmtDMY(new Date(s.timestamp));
     const key = date + '|' + s.order_number;
-    if (!groups[key]) groups[key] = { key, date, order: s.order_number, wh: getWhName(s.warehouse), client: reportClientName(s.client_name), data: [] };
+    if (!groups[key]) groups[key] = { key, date, order: s.order_number, wh: getWhName(s.warehouse), client: reportClientName(s.client_name),
+      status: short.has(s.client_name) ? 'вирівнювання' : 'очікує', data: [] };
     groups[key].data.push({ place: s.place || null, total: s.total || null, rawQR: s.rawQR || '', paCode: s.paCode || '' });
   });
   const box = LS.get('earlyOutbox') || {};
@@ -4053,7 +4065,9 @@ async function earlyUpload() {
   LS.set('earlyOutbox', box);
   await earlyOutboxFlush();
 }
-// Morning: after registries are loaded, count early parcels as received
+// Morning: after registries are loaded, count early parcels as received.
+// V5.29: the sheet returns the last 14 days of rows, closed ones too, so the mark "Отримано …" comes back
+// after the registries are re-loaded (it lives only in the phone's scans). Also runs when the app opens.
 let earlySyncBusy = false;
 async function earlySync() {
   if (!EARLY_SHEET_URL || earlySyncBusy || !navigator.onLine) return;
@@ -4079,7 +4093,7 @@ async function earlySync() {
           added++;
         });
       }
-      (close[regDate] = close[regDate] || []).push(row.key);
+      if (row.status !== 'закрито') (close[regDate] = close[regDate] || []).push(row.key);
     });
     if (added) { saveState(); updateImportStats(); if (currentPage === 'clients') renderClients(); if (currentPage === 'report') renderReport(); }
     for (const [regDate, keys] of Object.entries(close)) await earlyPost({ action: 'close', keys, regDate });
@@ -4573,6 +4587,7 @@ checkDateConsistency();
 setupHoldButton(document.getElementById('btn-clear-session'), 2000, clearSession);
 setupHoldButton(document.getElementById('btn-clear-force'), 2000, clearSessionNow);
 setupHoldButton(document.getElementById('btn-gate-force'), 2000, regGateForce);
+if (Object.values(state.registry).some(r => r.length)) setTimeout(earlySync, 3000);   // V5.29
 </script>
 </body>
 </html>
