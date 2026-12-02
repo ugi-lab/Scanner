@@ -1286,7 +1286,7 @@ const TG_CHAT_ID       = '-5114948003';                                // гру
 const EARLY_SHEET_URL  = 'https://script.google.com/macros/s/AKfycbxbKlQoflWjK-w0ydex5MYaOl1yus6JZ9BXVBOOxyNd3Oanl7tu7sa6Ihjo2dd8fu4kUQ/exec'; // Google Таблиця «Отримано раніше» (Apps Script)
 // ================================================================
 
-const APP_VERSION = 'V5.27';
+const APP_VERSION = 'V5.28';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1298,6 +1298,8 @@ const DEFAULT_WAREHOUSES = [
   { id:'mukachevo', name:'Мукачево', type:'normal' },
   { id:'khust', name:'Хуст', type:'normal' },
 ];
+// V5.28: the «Накл.» tab sorts invoices only of these warehouses (the others' invoices come with the goods)
+const INVOICE_WAREHOUSES = ['kyiv1', 'center'];
 const WH_CODES = { 'ЦЕНТР':'center', 'КИЕВ1':'kyiv1', 'ЛЬВОВ1':'lviv1', 'ЛЬВОВ2':'lviv2', 'РОВНО2':'rivne', 'МКЧ1':'mukachevo', 'ХУСТ1':'khust' };
 
 let state = {
@@ -1479,10 +1481,18 @@ function importExcel(file) {
 }
 
 // Excel buffer → { records, whId (from content or null), fileDate } or { error }
+// V5.28: a file is a registry only if its header says «Реєстр маршрутних листів» (NAV Delivery Register).
+// Anything else (Клієнти, the «Отримано раніше» sheet, the timers schedule…) → { notRegistry: true }.
+function isRegistryRows(rows) {
+  for (let i = 0; i < Math.min(rows.length, 15); i++)
+    for (const c of rows[i] || []) if (/реєстр\s+маршрутних|реестр\s+маршрутных/i.test(String(c))) return true;
+  return false;
+}
 function parseRegistryBuffer(buf) {
       const wb = XLSX.read(buf, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+      if (!isRegistryRows(rows)) return { notRegistry: true, error: 'Це не реєстр' };
       const detectedWh = detectWarehouseFromRows(rows);
 
       let colOrder = -1, colClient = -1, colPlaces = -1, colDelivery = -1, colAddress = -1, colSI = -1, startIdx = -1;
@@ -1673,7 +1683,7 @@ function applyRecords(records, whId, filename, fileDate, opts) {
   if (!state.invoices[whId]) state.invoices[whId] = [];
   const existingInv = new Set(state.invoices[whId].map(r => r.invoice_number));
   let invAdded = 0;
-  records.forEach(r => {
+  if (INVOICE_WAREHOUSES.includes(whId)) records.forEach(r => {
     if (r.invoice_number && !existingInv.has(r.invoice_number)) {
       state.invoices[whId].push({ invoice_number: r.invoice_number, order_number: r.order_number, client_name: r.client_name });
       existingInv.add(r.invoice_number);
@@ -1866,7 +1876,7 @@ function parseQR(raw) {
   }
 
   // Extract PA code for Center format: QR-PA6711704-QR-S...
-  const paMatch = raw.match(/QR-([A-Z]{2}\d+)-QR-/i);
+  const paMatch = raw.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i);
   const paCode = paMatch ? paMatch[1] : null;
 
   return { order_number, place, total, paCode, rawQR: raw };
@@ -3178,7 +3188,7 @@ function exportXLSX() {
     const scanRows = [...state.scans].reverse().map(s => {
       let place = '—';
       if (s.paCode) place = s.paCode;
-      else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+)-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
+      else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
       else if (s.place) place = s.place + '/' + (s.total || '?');
       return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Склад': getWhName(s.warehouse), 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
     });
@@ -3543,7 +3553,8 @@ async function drivePickFile() {
       const it = { fileName: f.name, modified: f.modifiedTime || '' };
       try {
         const reg = parseRegistryBuffer(await downloadDriveAny(f));
-        if (reg.error) it.error = reg.error;
+        if (reg.notRegistry) it.notRegistry = true;
+        else if (reg.error) it.error = reg.error;
         else Object.assign(it, reg);
       } catch (e) {
         console.warn('Drive: не вдалось прочитати ' + f.name, e);
@@ -3588,7 +3599,7 @@ function showDriveCheck(items) {
       + `</div>`);
   });
 
-  items.filter(it => it.error || !it.whId).forEach(it => {
+  items.filter(it => !it.notRegistry && (it.error || !it.whId)).forEach(it => {
     problems++;
     lines.push(`<div class="dc-row dc-bad"><b>${escHtml(it.fileName)}</b>`
       + `<div class="dc-warn">✕ ${escHtml(it.error || 'склад не розпізнано — файл пропущено')}</div></div>`);
@@ -4117,7 +4128,7 @@ function buildReportBlob(whId) {
     const scanRows = [...whScans].reverse().map(s => {
       let place = '—';
       if (s.paCode) place = s.paCode;
-      else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+)-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
+      else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
       else if (s.place) place = s.place + '/' + (s.total || '?');
       return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
     });
@@ -4442,7 +4453,7 @@ function updateInvStats() {
 
   // Registry hint
   const hint = document.getElementById('inv-registry-hint');
-  if (hint) hint.textContent = totalInv > 0 ? Object.keys(state.invoices).map(wh => getWhName(wh) + ': ' + (state.invoices[wh]||[]).length).join(' · ') : '';
+  if (hint) hint.textContent = totalInv > 0 ? Object.keys(state.invoices).filter(wh => (state.invoices[wh]||[]).length).map(wh => getWhName(wh) + ': ' + state.invoices[wh].length).join(' · ') : '';
 }
 
 function renderInvRecentScans() {
