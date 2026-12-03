@@ -992,7 +992,16 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
 <div id="page-settings" class="page">
 <div class="container">
 
-  <p class="section-title">Ручний імпорт реєстру</p>
+  <p class="section-title">Підключення</p>
+  <div class="card">
+    <div id="conn-status" style="font-size:13px;margin-bottom:10px;line-height:1.5">—</div>
+    <div style="display:flex;gap:8px">
+      <button class="btn btn-secondary" style="flex:1" onclick="openSetup()">📷 QR налаштування</button>
+      <button class="btn btn-secondary" style="flex:1" onclick="checkConnection()">Перевірити зв'язок</button>
+    </div>
+  </div>
+
+  <p class="section-title" style="margin-top:16px">Ручний імпорт реєстру</p>
   <div class="card">
     <p style="font-size:12px;color:var(--text2);margin-bottom:10px">Тільки якщо Drive недоступний. Склад визначається з вмісту файлу (код у шапці реєстру), назва файлу не важлива. Реєстр складу замінюється.</p>
     <button class="btn btn-secondary btn-full" onclick="document.getElementById('csv-input').click()">📂 Файл з телефону</button>
@@ -1050,6 +1059,17 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
 </div>
 </div>
 
+
+<!-- ======================== QR НАЛАШТУВАННЯ (V5.31) ======================== -->
+<div class="modal-overlay" id="modal-setup">
+  <div class="modal">
+    <div class="modal-title">Налаштування телефону</div>
+    <div class="modal-sub" id="setup-sub">Наведіть камеру на QR налаштування.</div>
+    <video id="setup-video" playsinline muted style="width:100%;max-height:50vh;object-fit:cover;border-radius:10px;background:#000;margin-top:8px"></video>
+    <canvas id="setup-canvas" style="display:none"></canvas>
+    <button class="btn btn-secondary btn-full" style="margin-top:12px;padding:12px" onclick="closeSetup()">Скасувати</button>
+  </div>
+</div>
 
 <!-- ======================== CLEAR WARNING (V5.18) ======================== -->
 <div class="modal-overlay" id="modal-clear-warn">
@@ -1276,17 +1296,13 @@ const LS = {
   del: k => localStorage.removeItem(k)
 };
 
-// ==================== НАЛАШТУВАННЯ АКАУНТІВ ====================
-// Усе, що прив'язане до акаунтів (Google, Telegram), — тільки тут.
-// Для переходу на робочі акаунти достатньо замінити ці значення.
-const GDRIVE_FOLDER_ID = '1Tvbd8H30AIAIxnSOcLdhqLJxNfhmZ7oi';            // папка «Сканер» на Google Drive
-const GDRIVE_API_KEY   = 'AIzaSyCJ-zzEk3tgRls-nv0M82730CRcYHUO9z8';      // ключ Google API (читання папки)
-const TG_TOKEN         = '8692620167:AAHZH-a3QoMDT-pjqQGPYabf7H5Cr99mxyQ'; // Telegram-бот
-const TG_CHAT_ID       = '-5114948003';                                // група для звітів
-const EARLY_SHEET_URL  = 'https://script.google.com/macros/s/AKfycbxbKlQoflWjK-w0ydex5MYaOl1yus6JZ9BXVBOOxyNd3Oanl7tu7sa6Ihjo2dd8fu4kUQ/exec'; // Google Таблиця «Отримано раніше» (Apps Script)
+// ==================== ПІДКЛЮЧЕННЯ (V5.31) ====================
+// У коді немає жодних ключів. Телефон знає тільки адресу сервера (Google Apps Script) і свій ключ доступу —
+// обидва приходять з QR налаштування (меню «Сканер» у Google Таблиці → «Показати QR для телефонів»).
+// Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.30';
+const APP_VERSION = 'V5.31';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1916,6 +1932,7 @@ function isDuplicate(parsed) {
 }
 
 function processScan(raw, forced = false, isManual = false) {
+  if (String(raw).startsWith(CFG_PREFIX)) { applyConfigQR(raw); return; }   // V5.31: QR налаштування
   const parsed = parseQR(raw);
   if (!parsed) { toast('❌ Не вдалось розпізнати QR'); return; }
 
@@ -3311,6 +3328,7 @@ function printReport() {
 // ======================== SETTINGS ========================
 function renderSettings() {
   updateClientBookStat();
+  renderConnStatus();
   // Warehouses
   const el = document.getElementById('warehouses-list');
   el.innerHTML = state.warehouses.map((w,i) => `
@@ -3483,52 +3501,128 @@ function clearSessionNow() {
 }
 
 
-// ======================== GOOGLE DRIVE ========================
-// GDRIVE_FOLDER_ID, GDRIVE_API_KEY — у блоці «НАЛАШТУВАННЯ АКАУНТІВ» на початку
-
-
-async function findDriveFileId(filename) {
-  const url = 'https://www.googleapis.com/drive/v3/files'
-    + '?q=' + encodeURIComponent('"' + GDRIVE_FOLDER_ID + '" in parents and name="' + filename + '" and trashed=false')
-    + '&fields=files(id,name,mimeType)'
-    + '&key=' + GDRIVE_API_KEY;
-  const r = await fetch(url);
+// ======================== СЕРВЕР (V5.31) ========================
+// Every request: POST { key, action, ... } to the Apps Script web app. Text/plain → no CORS preflight.
+const CFG_PREFIX = 'SKLADCFG|';
+function getCfg() { const c = LS.get('cfg'); return (c && c.url && c.key) ? c : null; }
+function parseConfigQR(text) {
+  const p = String(text || '').trim().split('|');
+  if (p.length !== 4 || p[0] !== 'SKLADCFG' || p[1] !== '1') return null;
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(p[2])) return null;
+  if (!/^[A-Za-z0-9]{24,}$/.test(p[3])) return null;
+  return { url: p[2], key: p[3] };
+}
+async function api(action, payload) {
+  const cfg = getCfg();
+  if (!cfg) { const e = new Error('not configured'); e.code = 'nocfg'; throw e; }
+  const r = await fetch(cfg.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(Object.assign({}, payload || {}, { key: cfg.key, action }))
+  });
   if (!r.ok) throw new Error('HTTP ' + r.status);
-  const data = await r.json();
-  return (data.files && data.files[0]) ? data.files[0] : null;
+  let d;
+  try { d = await r.json(); } catch (e) { throw new Error('сервер відповів не JSON'); }
+  if (!d.ok) { const e = new Error(d.error || 'server error'); e.code = d.error; throw e; }
+  return d;
+}
+function apiErrText(e) {
+  const c = e && e.code;
+  if (c === 'nocfg') return 'телефон не налаштовано — відскануйте QR налаштування';
+  if (c === 'key') return 'ключ телефону застарів — відскануйте новий QR налаштування';
+  if (c && /^setup/.test(c)) return 'сервер не налаштовано: ' + String(c).replace(/^setup:\s*/, '');
+  if (!navigator.onLine) return 'немає інтернету';
+  return 'немає зв\'язку з сервером (' + ((e && e.message) || e) + ')';
+}
+function b64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u.buffer;
+}
+async function blobToB64(blob) {
+  const u = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
-async function downloadDriveFileById(fileId, mimeType) {
-  const url = 'https://www.googleapis.com/drive/v3/files/' + fileId + '?alt=media&key=' + GDRIVE_API_KEY;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.arrayBuffer();
-}
-
-// V5.25: take EVERY registry file from the Drive folder, whatever its name.
-// The warehouse is read from the file content (row 8), then a check screen is shown before import.
-async function listDriveFolder() {
-  const url = 'https://www.googleapis.com/drive/v3/files'
-    + '?q=' + encodeURIComponent('"' + GDRIVE_FOLDER_ID + '" in parents and trashed=false')
-    + '&fields=files(id,name,mimeType,modifiedTime)&pageSize=200'
-    + '&key=' + GDRIVE_API_KEY;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const data = await r.json();
-  return data.files || [];
-}
-const GSHEET_MIME = 'application/vnd.google-apps.spreadsheet';
-const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-async function downloadDriveAny(f) {
-  // A file that Drive converted into a Google Sheet is exported back to xlsx
-  if (f.mimeType === GSHEET_MIME) {
-    const url = 'https://www.googleapis.com/drive/v3/files/' + f.id + '/export?mimeType=' + encodeURIComponent(XLSX_MIME) + '&key=' + GDRIVE_API_KEY;
-    const r = await fetch(url);
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return r.arrayBuffer();
+// QR налаштування: its own small camera window, so it works even before any registry is loaded
+async function applyConfigQR(text) {
+  const cfg = parseConfigQR(text);
+  if (!cfg) { toast('❌ Це не QR налаштування'); return; }
+  LS.set('cfg', { url: cfg.url, key: cfg.key, at: Date.now() });
+  renderConnStatus();
+  beep('success');
+  if (!navigator.onLine) { toast('✅ Телефон налаштовано. Зв\'язок перевіриться, коли буде інтернет.'); return; }
+  try {
+    await api('ping');
+    toast('✅ Телефон налаштовано');
+    earlyOutboxFlush();
+  } catch (e) {
+    toast('⚠️ Налаштовано, але: ' + apiErrText(e));
   }
-  return downloadDriveFileById(f.id, f.mimeType);
+  renderConnStatus();
 }
+let setupStream = null, setupTimer = null;
+async function openSetup(reason) {
+  const sub = document.getElementById('setup-sub');
+  sub.textContent = (reason ? reason + ' ' : '') + 'Наведіть камеру на QR налаштування (його показує адміністратор).';
+  document.getElementById('modal-setup').classList.add('show');
+  if (stream) stopCamera();
+  if (invStream) stopInvCamera();
+  let waited = 0;
+  while (typeof jsQR === 'undefined' && waited < 5000) { await new Promise(r => setTimeout(r, 200)); waited += 200; }
+  try {
+    setupStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    const v = document.getElementById('setup-video');
+    v.srcObject = setupStream;
+    await v.play();
+    setupTimer = setInterval(setupTick, 250);
+  } catch (e) {
+    sub.textContent = (reason ? reason + ' ' : '') + '❌ Камера недоступна: ' + e.message;
+  }
+}
+function setupTick() {
+  const v = document.getElementById('setup-video');
+  if (!v || v.readyState < 2 || !v.videoWidth || typeof jsQR === 'undefined') return;
+  const k = Math.min(1, 900 / v.videoWidth);
+  const c = document.getElementById('setup-canvas');
+  c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(v, 0, 0, c.width, c.height);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+  if (code && code.data && code.data.startsWith(CFG_PREFIX)) { closeSetup(); applyConfigQR(code.data); }
+}
+function closeSetup() {
+  if (setupTimer) { clearInterval(setupTimer); setupTimer = null; }
+  if (setupStream) { setupStream.getTracks().forEach(t => t.stop()); setupStream = null; }
+  const v = document.getElementById('setup-video');
+  if (v) v.srcObject = null;
+  document.getElementById('modal-setup').classList.remove('show');
+}
+function renderConnStatus(extra) {
+  const el = document.getElementById('conn-status');
+  if (!el) return;
+  const cfg = getCfg();
+  el.innerHTML = cfg
+    ? '✓ Телефон налаштовано · ключ …' + escHtml(cfg.key.slice(-4)) + (extra ? '<br>' + extra : '')
+    : '<span style="color:var(--red);font-weight:700">✗ Телефон не налаштовано</span> — відскануйте QR налаштування';
+}
+async function checkConnection() {
+  if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
+  renderConnStatus('⏳ Перевіряю…');
+  try {
+    const d = await api('ping');
+    renderConnStatus('✓ Сервер ' + escHtml(d.v || '') + ' · Telegram ' + (d.tg ? '✓' : '✗') + ' · Папка ' + (d.folder ? '✓' : '✗'));
+  } catch (e) {
+    renderConnStatus('<span style="color:var(--red)">✗ ' + escHtml(apiErrText(e)) + '</span>');
+  }
+}
+
+// ======================== GOOGLE DRIVE ========================
+// V5.31: the folder is read by the server; the phone gets the files as base64.
 function isClientBookName(name) { return /кл[іи][єе]нт/i.test(String(name || '')); }
 function dmyKey(d) { const p = String(d || '').split('.'); return p.length === 3 ? p[2] + p[1] + p[0] : ''; }
 function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
@@ -3536,23 +3630,28 @@ function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c =>
 let driveBusy = false;
 async function drivePickFile() {
   if (driveBusy) return;
+  if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
   if (!navigator.onLine) { toast('⚠️ Немає інтернету'); return; }
   driveBusy = true;
   toast('⏳ Завантажую реєстри з Drive...');
   try {
     let files;
-    try { files = await listDriveFolder(); }
-    catch (e) { console.warn('Drive list failed', e); toast('❌ Не вдалось відкрити папку Drive (' + e.message + ')'); return; }
+    try { files = (await api('drive')).files || []; }
+    catch (e) {
+      console.warn('Drive via server failed', e);
+      if (e.code === 'key') openSetup('Ключ телефону застарів.');
+      else toast('❌ Не вдалось завантажити реєстри: ' + apiErrText(e));
+      return;
+    }
 
-    const candidates = files.filter(f => !isClientBookName(f.name)
-      && (f.mimeType === GSHEET_MIME || f.mimeType === XLSX_MIME || /\.xlsx?$/i.test(f.name)));
+    const candidates = files.filter(f => !isClientBookName(f.name));
     if (!candidates.length) { toast('⚠️ У папці Drive немає реєстрів'); return; }
 
     const items = [];
     for (const f of candidates) {
-      const it = { fileName: f.name, modified: f.modifiedTime || '' };
+      const it = { fileName: f.name, modified: f.modified || '' };
       try {
-        const reg = parseRegistryBuffer(await downloadDriveAny(f));
+        const reg = parseRegistryBuffer(b64ToArrayBuffer(f.b64));
         if (reg.notRegistry) it.notRegistry = true;
         else if (reg.error) it.error = reg.error;
         else Object.assign(it, reg);
@@ -3629,257 +3728,20 @@ function showDriveCheck(items) {
   m.classList.add('show');
 }
 
-function showDrivePasteModal(wh) {
-  let modal = document.getElementById('drive-modal');
-  if (!modal) {
-    modal = document.createElement('div');
-    modal.id = 'drive-modal';
-    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:200;display:flex;align-items:center;justify-content:center;padding:16px';
-    document.body.appendChild(modal);
-  }
-  modal.dataset.wh = wh;
-  modal.style.display = 'flex';
-  modal.innerHTML = '';
-
-  const inner = document.createElement('div');
-  inner.style.cssText = 'background:var(--surface);border:1px solid var(--border);border-radius:12px;width:100%;max-width:420px;padding:20px';
-  inner.innerHTML = '<div style="font-weight:700;font-size:14px;margin-bottom:12px">📁 Google Drive</div>'
-    + '<div style="color:var(--text2);font-size:13px;margin-bottom:12px">Папку відкрито у новій вкладці.<br>Скопіюйте посилання на файл і вставте сюди:</div>'
-    + '<input id="drive-url-input" type="text" placeholder="https://drive.google.com/file/d/..." style="width:100%;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:10px;border-radius:8px;font-size:13px;margin-bottom:12px">'
-    + '<div id="drive-paste-btns" style="display:flex;gap:8px"></div>';
-
-  const btnCancel = document.createElement('button');
-  btnCancel.className = 'btn btn-secondary';
-  btnCancel.style.flex = '1';
-  btnCancel.textContent = 'Скасувати';
-  btnCancel.onclick = closeDriveModal;
-
-  const btnImport = document.createElement('button');
-  btnImport.className = 'btn btn-primary';
-  btnImport.style.flex = '2';
-  btnImport.textContent = 'Імпортувати';
-  btnImport.onclick = () => importFromDriveUrl(wh);
-
-  inner.querySelector('#drive-paste-btns').append(btnCancel, btnImport);
-  modal.appendChild(inner);
-}
-
-function showDriveModal(wh) {
-  // Create modal if not exists
-  let modal = document.getElementById('drive-modal');
-  if (!modal) {
-    modal = document.createElement('div');
-    modal.id = 'drive-modal';
-    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:200;display:flex;align-items:center;justify-content:center;padding:16px';
-    modal.innerHTML = '<div style="background:var(--surface);border:1px solid var(--border);border-radius:12px;width:100%;max-width:420px;max-height:80vh;display:flex;flex-direction:column">'
-      + '<div style="padding:14px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">'
-      + '<div style="font-weight:700;font-size:14px">📁 Google Drive — Сканер</div>'
-      + '<button onclick="closeDriveModal()" style="background:none;border:none;color:var(--text2);font-size:18px;cursor:pointer">✕</button>'
-      + '</div>'
-      + '<div id="drive-file-list" style="overflow-y:auto;flex:1;padding:8px"></div>'
-      + '</div>';
-    document.body.appendChild(modal);
-  }
-  modal.style.display = 'flex';
-  modal.dataset.wh = wh;
-
-  const list = document.getElementById('drive-file-list');
-  list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text2)">⏳ Завантажую список файлів...</div>';
-
-  // Fetch file list via public folder link
-  fetchDriveFiles(wh);
-}
-
-async function fetchDriveFiles(wh) {
-  const list = document.getElementById('drive-file-list');
-  try {
-    // Use public folder export URL
-    const folderUrl = 'https://drive.google.com/drive/folders/' + GDRIVE_FOLDER_ID;
-    
-    // Try Drive API v3 with public access
-    const apiUrl = 'https://www.googleapis.com/drive/v3/files'
-      + '?q=' + encodeURIComponent('"' + GDRIVE_FOLDER_ID + '" in parents and trashed=false')
-      + '&fields=files(id,name,mimeType,modifiedTime,size)'
-      + '&orderBy=modifiedTime+desc'
-      + '&supportsAllDrives=true';
-
-    const r = await fetch(apiUrl);
-    const data = await r.json();
-
-    if (data.error) {
-      // No API key — show manual link fallback
-      showDriveFallback(list, wh);
-      return;
-    }
-
-    const files = (data.files || []).filter(f =>
-      f.name.match(/\.(xlsx|xls|csv)$/i) ||
-      f.mimeType === 'application/vnd.google-apps.spreadsheet'
-    );
-
-    if (!files.length) {
-      list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text2)">Папка порожня.<br>Додайте Excel файли в папку "Сканер" на Drive.</div>';
-      return;
-    }
-
-    list.innerHTML = '';
-    files.forEach(f => {
-      const date = new Date(f.modifiedTime).toLocaleDateString('uk-UA');
-      const icon = (f.mimeType.includes('spreadsheet') || /\.xlsx?$/i.test(f.name)) ? '📊' : '📄';
-      const el = document.createElement('div');
-      el.style.cssText = 'padding:12px 14px;cursor:pointer;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px';
-      el.innerHTML = '<div style="font-size:20px">' + icon + '</div>'
-        + '<div style="flex:1"><div style="font-weight:600;font-size:13px">' + f.name + '</div>'
-        + '<div style="font-size:11px;color:var(--text2);margin-top:2px">' + date + '</div></div>'
-        + '<div style="color:var(--accent);font-size:18px">→</div>';
-      el.addEventListener('touchstart', () => el.style.background = 'var(--surface2)');
-      el.addEventListener('touchend', () => { el.style.background = ''; });
-      el.addEventListener('click', () => selectDriveFile(f.id, f.mimeType, f.name));
-      list.appendChild(el);
-    });
-
-  } catch(e) {
-    showDriveFallback(list, wh);
-  }
-}
-
-function showDriveFallback(list, wh) {
-  const div = document.createElement('div');
-  div.style.padding = '16px';
-  div.innerHTML = '<div style="color:var(--text2);font-size:13px;margin-bottom:12px">Вставте пряме посилання на файл з Google Drive:</div>'
-    + '<input id="drive-url-input" type="text" placeholder="https://drive.google.com/file/d/..."'
-    + ' style="width:100%;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:10px;border-radius:8px;font-size:13px;margin-bottom:10px">'
-    + '<div style="margin-top:8px;font-size:11px;color:var(--text2)">Або <a href="https://drive.google.com/drive/folders/' + GDRIVE_FOLDER_ID + '" target="_blank" style="color:var(--accent)">відкрийте папку Drive</a> і скопіюйте посилання на файл</div>';
-  const btn = document.createElement('button');
-  btn.className = 'btn btn-primary btn-full';
-  btn.textContent = 'Імпортувати';
-  btn.onclick = () => importFromDriveUrl(wh);
-  div.insertBefore(btn, div.lastChild);
-  list.innerHTML = '';
-  list.appendChild(div);
-}
-
-async function importFromDriveUrl(wh) {
-  const url = document.getElementById('drive-url-input').value.trim();
-  const match = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
-  if (!match) { toast('❌ Невірне посилання'); return; }
-  const fileId = match[1];
-  toast('⏳ Завантажую...');
-  closeDriveModal();
-  try {
-    // Try direct download
-    const dlUrl = 'https://drive.google.com/uc?export=download&id=' + fileId;
-    const r = await fetch(dlUrl);
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const buf = await r.arrayBuffer();
-    const file = new File([buf], 'import.xlsx');
-    importExcel(file, wh);
-  } catch(e) {
-    toast('❌ Не вдалось завантажити. Перевірте доступ до файлу.');
-  }
-}
-
-async function selectDriveFile(fileId, mimeType, fileName) {
-  const wh = document.getElementById('drive-modal').dataset.wh;
-  closeDriveModal();
-  toast('⏳ Завантажую ' + fileName + '...');
-  try {
-    const buf = await driveDownloadFile(fileId, mimeType);
-    if (mimeType === 'text/csv' || fileName.endsWith('.csv')) {
-      importCSVBuffer(buf, wh, fileName);
-    } else {
-      const file = new File([buf], fileName);
-      importExcel(file, wh);
-    }
-  } catch(e) {
-    toast('❌ Помилка: ' + e.message);
-  }
-}
-
-function closeDriveModal() {
-  const m = document.getElementById('drive-modal');
-  if (m) m.style.display = 'none';
-}
-
-async function exportToDrive() {
-  if (!window.xlsxReady) { toast('⏳ Бібліотека завантажується...'); return; }
-  
-  const whName = getWhName(selectedReportWh);
-  const date = new Date().toLocaleDateString('uk-UA');
-  const rows = state.registry[selectedReportWh] || [];
-  const scans = state.scans.filter(s => s.warehouse === selectedReportWh);
-  const scanMap = {};
-  scans.forEach(s => {
-    if (!scanMap[s.order_number]) scanMap[s.order_number] = { fact: 0, client_name: s.client_name };
-    scanMap[s.order_number].fact++;
-  });
-  const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
-  let totalExp = 0, totalFact = 0;
-  const dataRows = [];
-  allOrders.forEach(ord => {
-    const reg = rows.find(r => r.order_number === ord);
-    const scan = scanMap[ord] || { fact: 0 };
-    const exp = reg ? (reg.expected_places || 0) : 0;
-    const fact = scan.fact;
-    totalExp += exp; totalFact += fact;
-    const whObjD = state.warehouses.find(w => w.id === selectedReportWh);
-    const isCenterD = whObjD && whObjD.type === 'center';
-    let status;
-    if (!reg) status = 'Поза реєстром';
-    else if (fact === 0) status = 'Недостача';
-    else if (!isCenterD && exp > 0 && fact < exp) status = 'Недостача';
-    else if (!isCenterD && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = earlyLabel(ord) || 'OK';
-    dataRows.push({ 'Клієнт': reg?.client_name || scan.client_name || '—', '№ замовлення': fmtOrder(ord), 'Очікується': exp || '', 'Факт': fact, 'Статус': status });
-  });
-
-  const wb = XLSX.utils.book_new();
-  const headerInfo = [['Звіт прийому товару — ' + whName], ['Дата: ' + date], ['Замовлень: ' + allOrders.size + '   Очікується: ' + totalExp + '   Факт: ' + totalFact], []];
-  const ws = XLSX.utils.aoa_to_sheet(headerInfo);
-  XLSX.utils.sheet_add_json(ws, dataRows, { origin: 'A5' });
-  ws['!cols'] = [{ wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 8 }, { wch: 16 }];
-  ws['!pageSetup'] = { fitToPage: true, fitToWidth: 1, fitToHeight: 0, orientation: 'landscape' };
-  XLSX.utils.book_append_sheet(wb, ws, whName.substring(0, 31));
-  const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-  const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const filename = 'zvit_' + whName + '_' + date.replace(/\./g, '-') + '.xlsx';
-
-  // Upload via resumable upload to public folder
-  toast('⏳ Завантажую звіт в Drive...');
-  try {
-    const metadata = { name: filename, parents: [GDRIVE_FOLDER_ID] };
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-    form.append('file', blob);
-
-    const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-      method: 'POST',
-      body: form
-    });
-    const data = await r.json();
-    if (data.id) {
-      toast('✅ Звіт збережено в Drive: ' + filename);
-    } else {
-      // Fallback to local download
-      toast('⚠️ Drive недоступний — збережено локально');
-      XLSX.writeFile(wb, filename, { cellStyles: true });
-    }
-  } catch(e) {
-    toast('⚠️ Drive недоступний — збережено локально');
-    XLSX.writeFile(wb, filename, { cellStyles: true });
-  }
-}
-
 // ======================== CLIENT BOOK ========================
+async function fetchClientBookBuf() {
+  const d = await api('clients');
+  return d.file ? b64ToArrayBuffer(d.file.b64) : null;
+}
 async function loadClientBookFromDrive() {
+  if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
   toast('⏳ Завантажую базу клієнтів...');
   try {
-    const fileInfo = await findDriveFileId('Клієнти.xlsx');
-    if (!fileInfo) { toast('❌ Файл Клієнти.xlsx не знайдено в папці Drive'); return; }
-    const buf = await downloadDriveFileById(fileInfo.id, fileInfo.mimeType);
+    const buf = await fetchClientBookBuf();
+    if (!buf) { toast('❌ Файл Клієнти.xlsx не знайдено в папці Drive'); return; }
     importClientBook(buf);
   } catch(e) {
-    toast('❌ Помилка: ' + e.message);
+    toast('❌ ' + apiErrText(e));
   }
 }
 
@@ -3903,10 +3765,9 @@ async function refreshClientBookSilently() {
   if (Date.now() - clientBookSilentAt < 60000) return;   // once per import batch
   clientBookSilentAt = Date.now();
   try {
-    if (!navigator.onLine) return;
-    const fileInfo = await findDriveFileId('Клієнти.xlsx');
-    if (!fileInfo) return;
-    const buf = await downloadDriveFileById(fileInfo.id, fileInfo.mimeType);
+    if (!navigator.onLine || !getCfg()) return;
+    const buf = await fetchClientBookBuf();
+    if (!buf) return;
     const clients = parseClientBook(buf);
     if (!clients.length) return;
     state.clientBook = clients;
@@ -4017,17 +3878,15 @@ function earlyLabel(ord) {
   const s = state.scans.find(x => x.order_number === ord && x.early);
   return s ? 'Отримано ' + s.early.slice(0, 5) : '';
 }
-async function earlyPost(body) {
-  const r = await fetch(EARLY_SHEET_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
-  const d = await r.json();
-  if (!d.ok) throw new Error(d.error || 'sheet error');
-  return d;
+// V5.31: through the server (the key comes from the QR налаштування)
+function earlyPost(body) {
+  return api(body.action === 'add' ? 'early_add' : 'early_close', body);
 }
 // Outbox: { key: row } — rows that still have to reach the sheet
 async function earlyOutboxFlush() {
   const box = LS.get('earlyOutbox') || {};
   const rows = Object.values(box);
-  if (!rows.length || !navigator.onLine) return;
+  if (!rows.length || !navigator.onLine || !getCfg()) return;
   try {
     await earlyPost({ action: 'add', rows });
     const now = LS.get('earlyOutbox') || {};
@@ -4049,7 +3908,7 @@ function clientsWithShortage() {
   return { has: name => set.has(norm(name)) };
 }
 async function earlyUpload() {
-  if (!EARLY_SHEET_URL) return;
+  // V5.31: rows are kept in the outbox even when the phone is not configured yet
   const short = clientsWithShortage();
   const groups = {};
   state.scans.forEach(s => {
@@ -4070,13 +3929,11 @@ async function earlyUpload() {
 // after the registries are re-loaded (it lives only in the phone's scans). Also runs when the app opens.
 let earlySyncBusy = false;
 async function earlySync() {
-  if (!EARLY_SHEET_URL || earlySyncBusy || !navigator.onLine) return;
+  if (!getCfg() || earlySyncBusy || !navigator.onLine) return;
   earlySyncBusy = true;
   try {
     await earlyOutboxFlush();
-    const r = await fetch(EARLY_SHEET_URL);
-    const d = await r.json();
-    if (!d.ok) throw new Error(d.error || 'sheet error');
+    const d = await api('early_list');
     const close = {};   // regDate -> [keys]
     let added = 0;
     (d.rows || []).forEach(row => {
@@ -4105,20 +3962,9 @@ async function earlySync() {
 }
 
 // ======================== TELEGRAM ========================
-// TG_TOKEN, TG_CHAT_ID — у блоці «НАЛАШТУВАННЯ АКАУНТІВ» на початку
-
+// V5.31: the bot token lives only on the server
 async function sendToTelegram(blob, filename, caption) {
-  const form = new FormData();
-  form.append('chat_id', TG_CHAT_ID);
-  form.append('document', blob, filename);
-  form.append('caption', caption);
-  const r = await fetch('https://api.telegram.org/bot' + TG_TOKEN + '/sendDocument', {
-    method: 'POST',
-    body: form
-  });
-  const data = await r.json();
-  if (!data.ok) throw new Error(data.description || 'Telegram error');
-  return data;
+  return api('tg_send', { filename, caption, b64: await blobToB64(blob) });
 }
 
 // V5.30: ONE file for Telegram. Each warehouse is its own tab (Київ1, Центр, Львів1 … in the
@@ -4204,10 +4050,11 @@ async function exportToTelegram() {
 
   const whIds = Object.keys(state.registry);
   if (!whIds.length) { toast('⚠️ Немає імпортованих даних'); return; }
+  if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
 
   toast('⏳ Формую та відправляю файли...');
 
-  let sent = 0, errors = 0;
+  let sent = 0, errors = 0, lastErr = null;
 
   // V5.30: one file, a tab per warehouse
   const result = buildCombinedReportBlob();
@@ -4217,6 +4064,7 @@ async function exportToTelegram() {
       sent = 1;
     } catch(e) {
       errors++;
+      lastErr = e;
       console.error('TG error (report)', e);
     }
   }
@@ -4228,16 +4076,14 @@ async function exportToTelegram() {
   if (notif) {
     try {
       await sendToTelegram(notif.blob, notif.filename, notif.caption);
-      toast((sent ? '✅ Відправлено звіт + оповіщення' : '⚠️ Звіт не відправлено, оповіщення відправлено') + (errors ? ' (помилка звіту)' : ''));
+      toast(sent ? '✅ Відправлено звіт + оповіщення' : '⚠️ Звіт не відправлено (' + apiErrText(lastErr) + '), оповіщення відправлено');
     } catch(e) {
-      toast((sent ? '✅ Звіт відправлено' : '⚠️ Звіт не відправлено') + ', помилка оповіщення: ' + e.message);
+      toast((sent ? '✅ Звіт відправлено' : '❌ Звіт не відправлено') + ', помилка оповіщення: ' + apiErrText(e));
     }
   } else {
-    if (sent > 0) {
-      toast('✅ Звіт відправлено. Клієнтів з самовивозом немає.');
-    } else {
-      toast('⚠️ Немає даних для відправки');
-    }
+    if (sent > 0) toast('✅ Звіт відправлено. Клієнтів з самовивозом немає.');
+    else if (lastErr) toast('❌ Звіт не відправлено: ' + apiErrText(lastErr));
+    else toast('⚠️ Немає даних для відправки');
   }
 }
 
