@@ -1286,7 +1286,7 @@ const TG_CHAT_ID       = '-5114948003';                                // гру
 const EARLY_SHEET_URL  = 'https://script.google.com/macros/s/AKfycbxbKlQoflWjK-w0ydex5MYaOl1yus6JZ9BXVBOOxyNd3Oanl7tu7sa6Ihjo2dd8fu4kUQ/exec'; // Google Таблиця «Отримано раніше» (Apps Script)
 // ================================================================
 
-const APP_VERSION = 'V5.29';
+const APP_VERSION = 'V5.30';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -4121,43 +4121,46 @@ async function sendToTelegram(blob, filename, caption) {
   return data;
 }
 
-function buildReportBlob(whId) {
-  const whName = getWhName(whId);
+// V5.30: ONE file for Telegram. Each warehouse is its own tab (Київ1, Центр, Львів1 … in the
+// warehouse list order), so printing "the whole workbook" starts every warehouse on a new sheet of paper.
+// The scan log of all warehouses is one hidden tab at the end (hidden tabs are not printed).
+function scanLogRow(s) {
+  let place = '—';
+  if (s.paCode) place = s.paCode;
+  else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
+  else if (s.place) place = s.place + '/' + (s.total || '?');
+  return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
+}
+function buildCombinedReportBlob() {
   const date = new Date().toLocaleDateString('uk-UA');
-  const rows = state.registry[whId] || [];
-  const scanMap = buildScanMap(whId);
-  const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
-  if (!allOrders.size) return null;
-
-  const whObj = state.warehouses.find(w => w.id === whId);
-  const isCenter = whObj && whObj.type === 'center';
-  const regDateB = state.registryDates[whId] || '';
-  const rep = buildReportSheet(whName, date, regDateB, rows, scanMap, allOrders, isCenter);
-  const totalFact = rep.totalFact;
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, rep.ws, whName.substring(0, 31));
-
-  const whScans = state.scans.filter(s => s.warehouse === whId);
-  if (whScans.length) {
-    const scanRows = [...whScans].reverse().map(s => {
-      let place = '—';
-      if (s.paCode) place = s.paCode;
-      else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
-      else if (s.place) place = s.place + '/' + (s.total || '?');
-      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
-    });
-    const wsLog = XLSX.utils.json_to_sheet(scanRows);
-    wsLog['!cols'] = [{ wch: 20 }, { wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 8 }, { wch: 40 }];
+  const lines = [];
+  const logRows = [];
+  state.warehouses.forEach(w => {
+    const whId = w.id;
+    const rows = state.registry[whId] || [];
+    const scanMap = buildScanMap(whId);
+    const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
+    if (!allOrders.size) return;
+    const rep = buildReportSheet(w.name, date, state.registryDates[whId] || '', rows, scanMap, allOrders, w.type === 'center');
+    XLSX.utils.book_append_sheet(wb, rep.ws, w.name.substring(0, 31));
+    lines.push(w.name + ': ' + allOrders.size + ' зам., факт ' + rep.totalFact);
+    [...state.scans.filter(s => s.warehouse === whId)].reverse().forEach(s => logRows.push(scanLogRow(s)));
+  });
+  if (!wb.SheetNames.length) return null;
+  if (logRows.length) {
+    const wsLog = XLSX.utils.json_to_sheet(logRows);
+    wsLog['!cols'] = [{ wch: 10 }, { wch: 20 }, { wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 8 }, { wch: 40 }];
     wsLog['!margins'] = RPT_MARGINS;
     XLSX.utils.book_append_sheet(wb, wsLog, 'Лог сканувань');
+    wb.Workbook = { Sheets: wb.SheetNames.map((name, i) => ({ name, Hidden: i === wb.SheetNames.length - 1 ? 1 : 0 })) };
   }
-
   const wbout = xlsxBytes(wb);
   return {
     blob: new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-    filename: 'Результат_' + whName + '_' + date.replace(/\./g, '-') + '.xlsx',
-    caption: '📦 ' + whName + ' · ' + date + ' · Замовлень: ' + allOrders.size + ', Факт: ' + totalFact,
-    totalFact
+    filename: 'Звіт_' + date.replace(/\./g, '-') + '.xlsx',
+    caption: '📦 Звіт прийому · ' + date + '\n' + lines.join('\n'),
+    count: lines.length
   };
 }
 
@@ -4204,18 +4207,17 @@ async function exportToTelegram() {
 
   toast('⏳ Формую та відправляю файли...');
 
-  let sent = 0, skipped = 0, errors = 0;
+  let sent = 0, errors = 0;
 
-  // Send report for each warehouse that has scans
-  for (const whId of whIds) {
-    const result = buildReportBlob(whId);
-    if (!result) { skipped++; continue; }
+  // V5.30: one file, a tab per warehouse
+  const result = buildCombinedReportBlob();
+  if (result) {
     try {
       await sendToTelegram(result.blob, result.filename, result.caption);
-      sent++;
+      sent = 1;
     } catch(e) {
       errors++;
-      console.error('TG error for ' + whId, e);
+      console.error('TG error (report)', e);
     }
   }
   if (sent > 0 && !errors) markTelegramSent();
@@ -4226,13 +4228,13 @@ async function exportToTelegram() {
   if (notif) {
     try {
       await sendToTelegram(notif.blob, notif.filename, notif.caption);
-      toast('✅ Відправлено: ' + sent + ' звітів + оповіщення' + (errors ? ' (помилок: ' + errors + ')' : ''));
+      toast((sent ? '✅ Відправлено звіт + оповіщення' : '⚠️ Звіт не відправлено, оповіщення відправлено') + (errors ? ' (помилка звіту)' : ''));
     } catch(e) {
-      toast('✅ Звіти відправлено (' + sent + '), помилка оповіщення: ' + e.message);
+      toast((sent ? '✅ Звіт відправлено' : '⚠️ Звіт не відправлено') + ', помилка оповіщення: ' + e.message);
     }
   } else {
     if (sent > 0) {
-      toast('✅ Відправлено ' + sent + ' звітів. Клієнтів з самовивозом немає.');
+      toast('✅ Звіт відправлено. Клієнтів з самовивозом немає.');
     } else {
       toast('⚠️ Немає даних для відправки');
     }
