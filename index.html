@@ -1302,7 +1302,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.31';
+const APP_VERSION = 'V5.32';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1327,6 +1327,7 @@ let state = {
   clientBook: [], // [ {code, name} ] loaded from Клієнти.xlsx
   invoices: {},      // { warehouse: [{invoice_number, order_number, client_name}] }
   invoiceScans: [],  // [{invoice_number, client_name, order_number, warehouse, timestamp}]
+  late: {},          // V5.32: { order: {order_number, client_name, warehouse, expected_places, short:'DD.MM.YYYY', keys, rows} } — earlier shortages
   colMap: { order: ['order_number','номер замовлення','order','замовлення'], client: ['client_name','клієнт','client','name','ім\'я'], places: ['expected_places','місця','qty','кількість','places'] },
 };
 
@@ -1342,6 +1343,7 @@ function loadState() {
   state.invoices = LS.get('invoices') || {};
   state.invoiceScans = LS.get('invoiceScans') || [];
   state.invoicePlaces = LS.get('invoicePlaces') || {};
+  state.late = LS.get('late') || {};
   const savedColMap = LS.get('colMap');
   if (savedColMap) state.colMap = savedColMap;
 }
@@ -1357,6 +1359,7 @@ function saveState() {
   LS.set('invoices', state.invoices);
   LS.set('invoiceScans', state.invoiceScans);
   LS.set('invoicePlaces', state.invoicePlaces);
+  LS.set('late', state.late);
 }
 
 // ======================== PAGE NAV ========================
@@ -1899,12 +1902,23 @@ function parseQR(raw) {
 }
 
 // ======================== SCAN LOGIC ========================
-function findInRegistry(order_number) {
+function findInTodayRegistry(order_number) {
   for (const [wh, rows] of Object.entries(state.registry)) {
     const row = rows.find(r => r.order_number === order_number);
     if (row) return { ...row, warehouse: wh };
   }
   return null;
+}
+// V5.32: an order that was short on an earlier day is "known" too (late delivery of that shortage):
+// the scanner takes client, warehouse and address from it — the worker just scans.
+function findInRegistry(order_number) {
+  const r = findInTodayRegistry(order_number);
+  if (r) return r;
+  const l = state.late && state.late[order_number];
+  return l ? { ...l, late: l.short } : null;
+}
+function lateExtra(reg) {
+  return reg && reg.late ? { late: reg.late, lateExp: reg.expected_places || 0, latePickup: isPickupRow(reg) } : null;
 }
 
 function getScanCount(order_number) {
@@ -1994,7 +2008,7 @@ function processScan(raw, forced = false, isManual = false) {
     showStatus('red', '⚠️ Перевищення!', reg.client_name, order_number, fact, place, total, expected, deliveryInfoFor(reg));
     beep('error');
     toast(`⚠️ Очікується ${expected}, вже ${fact}`);
-    recordScan(order_number, reg.client_name, reg.warehouse, place, total, isManual, expected, rawQR, paCode);
+    recordScan(order_number, reg.client_name, reg.warehouse, place, total, isManual, expected, rawQR, paCode, lateExtra(reg));
     return;
   }
 
@@ -2016,7 +2030,7 @@ function processScan(raw, forced = false, isManual = false) {
 
   showStatus(color, label, reg.client_name, order_number, fact, place, total, expected, deliveryInfo);
   beep(isFirstForClient ? 'success' : 'info');
-  recordScan(order_number, reg.client_name, reg.warehouse, place, total, isManual, expected, rawQR, paCode);
+  recordScan(order_number, reg.client_name, reg.warehouse, place, total, isManual, expected, rawQR, paCode, lateExtra(reg));
 
   // Two-address warning
   if (state.twoAddr.some(n => reg.client_name.toLowerCase().includes(n.toLowerCase()))) {
@@ -2060,8 +2074,8 @@ function deliveryInfoForClient(name) {
   return { type: 'address', text: 'Різні адреси: ' + opts.join(' · ') };
 }
 
-function recordScan(order_number, client_name, warehouse, place, total, manual, expected, rawQR, paCode) {
-  state.scans.push({ order_number, client_name, warehouse, place, total, manual, expected, rawQR, paCode, timestamp: Date.now() });
+function recordScan(order_number, client_name, warehouse, place, total, manual, expected, rawQR, paCode, extra) {
+  state.scans.push(Object.assign({ order_number, client_name, warehouse, place, total, manual, expected, rawQR, paCode, timestamp: Date.now() }, extra || {}));
   saveState();
   document.getElementById('stat-scanned').textContent = state.scans.length;
   renderRecentScans();
@@ -2207,6 +2221,44 @@ function getScanCrop(video, fractionW, fractionH) {
   return { cropX, cropY, cropW, cropH };
 }
 
+// V5.32: the barcode beside the QR on LB15 labels carries the same text as the QR — read when the QR in the
+// frame is not readable (painted over, folded over an edge). Only LB15 codes are accepted; the Center barcode
+// (box number only) and product barcodes are ignored. Same engine as the «Накл.» tab (BarcodeDetector).
+// The barcode is long and thin, so it is looked for in the whole camera window the worker sees (not only in
+// the QR frame), at full camera resolution: a barcode readable at all is large in the window, i.e. it is the
+// label the phone is pointed at. Parts of the frame hidden by the window (above/below) are not looked at.
+// The camera and the QR reading are exactly as before (720p, same frame, same jsQR calls).
+const LB_CODE_RE = /^LB\d+-S\d{10}-\d+\/\d+$/;
+let mainBarcode = null, mainBarcodeBusy = false, mainBarcodeCanvas = null;
+function mainBarcodeDetector() {
+  if (mainBarcode === null) {
+    mainBarcode = false;
+    try { if ('BarcodeDetector' in window) mainBarcode = new BarcodeDetector({ formats: ['code_128'] }); } catch (e) { mainBarcode = false; }
+  }
+  return mainBarcode;
+}
+function scanBarcode(video) {
+  const bd = mainBarcodeDetector();
+  if (!bd || mainBarcodeBusy) return;
+  const { cropX, cropY, cropW, cropH } = getScanCrop(video, 1, 1);   // the visible camera window
+  if (cropW < 16 || cropH < 16) return;
+  const c = mainBarcodeCanvas || (mainBarcodeCanvas = document.createElement('canvas'));
+  c.width = cropW;
+  c.height = cropH;
+  c.getContext('2d').drawImage(video, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+  mainBarcodeBusy = true;
+  bd.detect(c).then(list => {
+    const hit = (list || []).map(b => String(b.rawValue || '').trim()).find(v => LB_CODE_RE.test(v));
+    if (!hit || !stream || Date.now() < scanBlockedUntil) return;   // camera stopped / a window is open meanwhile
+    const now = Date.now();
+    if (hit !== lastScanned || now - lastScannedTime > 1500) {
+      lastScanned = hit;
+      lastScannedTime = now;
+      processScan(hit);
+    }
+  }).catch(() => {}).finally(() => { mainBarcodeBusy = false; });
+}
+
 function scanLoop() {
   const video  = document.getElementById('qrVideo');
   const canvas = document.getElementById('qrCanvas');
@@ -2222,9 +2274,12 @@ function scanLoop() {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
   const imageData = ctx.getImageData(0, 0, cropW, cropH);
+  let code = null;
   try {
-    let code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
+    code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
     if (!code) code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'onlyInvert' });
+  } catch(e) { code = null; }   // jsQR sometimes throws on frames without a readable QR (e.g. a painted-over one)
+  try {
     if (code && code.data) {
       const now = Date.now();
       if (code.data !== lastScanned || now - lastScannedTime > 1500) {
@@ -2232,6 +2287,8 @@ function scanLoop() {
         lastScannedTime = now;
         processScan(code.data);
       }
+    } else {
+      scanBarcode(video);   // V5.32: no QR read in the frame → the barcode beside it
     }
   } catch(e) {}
 }
@@ -2747,6 +2804,10 @@ function resolveLabel(token) {
   if (!cands.length && c.last4.length) Object.entries(state.registry).forEach(([wh, rows]) => rows.forEach(x => {
     if (c.last4.some(l => x.order_number.endsWith(l))) cands.push({ ...x, warehouse: wh });
   }));
+  // V5.32: an earlier shortage delivered late, read by the last 4 digits
+  if (!cands.length && c.last4.length) Object.values(state.late || {}).forEach(x => {
+    if (c.last4.some(l => x.order_number.endsWith(l))) cands.push({ ...x });
+  });
   cands = cands.filter((x, i) => cands.findIndex(y => y.order_number === x.order_number) === i);
   if (client && cands.length > 1) { const mine = cands.filter(x => normName(x.client_name) === normName(client.name)); if (mine.length) cands = mine; }
 
@@ -2945,7 +3006,7 @@ function renderClients() {
     return `<div class="client-row ${cls}">
       <div class="client-row-info">
         <div class="client-row-name">${c.client_name}${twoAddr ? '<span class="two-addr-badge">2 адр.</span>' : ''}</div>
-        <div class="client-row-order">${fmtOrder(c.order_number)} · ${getWhName(c.warehouse)}${earlyLabel(c.order_number) ? ' · ' + earlyLabel(c.order_number) : ''}</div>
+        <div class="client-row-order">${fmtOrder(c.order_number)} · ${getWhName(c.warehouse)}${(earlyLabel(c.order_number) || lateLabel(c.order_number)) ? ' · ' + (earlyLabel(c.order_number) || lateLabel(c.order_number)) : ''}</div>
       </div>
       <div class="client-row-count">${fact}/${exp || '?'}</div>
     </div>`;
@@ -3006,17 +3067,12 @@ function renderReportTable() {
   allOrders.forEach(ord => {
     const reg = rows.find(r => r.order_number === ord);
     const scan = scanMap[ord] || { fact: 0 };
-    const exp = reg ? (reg.expected_places || 0) : 0;
     const fact = scan.fact;
+    const st = orderStatus(ord, reg, fact, isCenter);
+    const exp = st.exp;
     totalExp += exp;
     totalFact += fact;
-
-    let statusCls, statusTxt;
-    if (!reg) { statusCls = 'status-unreg'; statusTxt = 'Поза реєстром'; }
-    else if (fact === 0) { statusCls = 'status-under'; statusTxt = 'Недостача'; }
-    else if (!isCenter && exp > 0 && fact < exp) { statusCls = 'status-under'; statusTxt = 'Недостача'; }
-    else if (!isCenter && exp > 0 && fact > exp) { statusCls = 'status-over'; statusTxt = 'Надлишок'; }
-    else { statusCls = 'status-ok'; statusTxt = earlyLabel(ord) || 'OK'; }
+    const statusCls = st.cls, statusTxt = st.status;
 
     const clientName = reg?.client_name || scan.client_name || '—';
     const twoAddr = state.twoAddr.some(n => clientName.toLowerCase().includes(n.toLowerCase()));
@@ -3057,36 +3113,42 @@ function reportClientName(name) {
 // Sections: ВИРІВНЮВАННЯ (client has both shortage and surplus) → НЕДОСТАЧА → НАДЛИШОК → ВСЕ ГАРАЗД.
 const RPT_MARGINS = { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.3, footer: 0.3 };
 
-function buildReportSheet(whName, date, regDate, rows, scanMap, allOrders, isCenter) {
-  let totalExp = 0, totalFact = 0;
+// V5.32: the one status rule (screen, Excel, PDF). An order that is not in today's registry but is the
+// late delivery of an earlier shortage: "Довезено · недостача 04.12" (or still short, if only part came).
+function orderStatus(ord, reg, fact, isCenter) {
+  if (!reg) {
+    const l = lateOf(ord);
+    if (l) return (isCenter ? fact > 0 : fact >= l.exp)
+      ? { exp: l.exp, status: 'Довезено · недостача ' + l.date.slice(0, 5), cls: 'status-ok', inReg: true, late: true }
+      : { exp: l.exp, status: 'Недостача · довезено ' + fact + ' з ' + l.exp, cls: 'status-under', inReg: true, late: true };
+    return { exp: 0, status: 'Поза реєстром', cls: 'status-unreg', inReg: false };
+  }
+  const exp = reg.expected_places || 0;
+  if (fact === 0) return { exp, status: 'Недостача', cls: 'status-under', inReg: true };
+  if (!isCenter && exp > 0 && fact < exp) return { exp, status: 'Недостача', cls: 'status-under', inReg: true };
+  if (!isCenter && exp > 0 && fact > exp) return { exp, status: 'Надлишок', cls: 'status-over', inReg: true };
+  return { exp, status: earlyLabel(ord) || 'OK', cls: 'status-ok', inReg: true };
+}
+function reportItems(rows, scanMap, allOrders, isCenter) {
   const items = [];
   allOrders.forEach(ord => {
     const reg = rows.find(r => r.order_number === ord);
     const scan = scanMap[ord] || { fact: 0 };
-    const exp = reg ? (reg.expected_places || 0) : 0;
-    const fact = scan.fact;
-    totalExp += exp; totalFact += fact;
-    let status;
-    if (!reg) status = 'Поза реєстром';
-    else if (fact === 0) status = 'Недостача';
-    else if (!isCenter && exp > 0 && fact < exp) status = 'Недостача';
-    else if (!isCenter && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = earlyLabel(ord) || 'OK';
-    items.push({ client: reportClientName(reg?.client_name || scan.client_name), ord: fmtOrder(ord), exp, fact, status, inReg: !!reg });
+    const st = orderStatus(ord, reg, scan.fact, isCenter);
+    items.push({ client: reportClientName(reg?.client_name || scan.client_name), order: ord, ord: fmtOrder(ord), exp: st.exp, fact: scan.fact,
+      status: st.status, inReg: st.inReg, late: !!st.late });
   });
+  return items;
+}
+function buildReportSheet(whName, date, regDate, rows, scanMap, allOrders, isCenter) {
+  const items = reportItems(rows, scanMap, allOrders, isCenter);
+  const totalExp = items.reduce((s, i) => s + i.exp, 0), totalFact = items.reduce((s, i) => s + i.fact, 0);
   const ws = renderReportSheet({ whName, date, regDate, orders: allOrders.size, totalExp, totalFact }, items);
   return { ws, totalExp, totalFact };
 }
-
-function renderReportSheet(meta, items) {
-  const F = { name: 'Calibri', sz: 12 }, BOLD = { ...F, bold: true };
-  const line = { style: 'thin', color: { rgb: 'D0D0D0' } }, dark = { style: 'thin', color: { rgb: '7F7F7F' } };
-  const st = o => Object.assign({ font: { ...F }, alignment: { vertical: 'center' } }, o || {});
-  const cell = (v, s) => ({ v, t: typeof v === 'number' ? 'n' : 's', s });
-  const H = c => (c === 2 || c === 3) ? 'center' : 'left';
-  const isMinus = i => i.status === 'Недостача', isPlus = i => i.status === 'Поза реєстром' || i.status === 'Надлишок';
-
-  // group by client
+// Groups of the report: вирівнювання (minus and plus of one client), недостача, надлишок, все гаразд
+function groupReportItems(items) {
+  const isMinus = i => /^Недостача/.test(i.status), isPlus = i => i.status === 'Поза реєстром' || i.status === 'Надлишок';
   const groups = new Map();
   items.forEach(i => { const k = i.client.toLowerCase().replace(/\s+/g, ' ').trim(); if (!groups.has(k)) groups.set(k, { client: i.client, items: [] }); groups.get(k).items.push(i); });
   const byName = (a, b) => a.client.localeCompare(b.client, 'uk');
@@ -3094,7 +3156,7 @@ function renderReportSheet(meta, items) {
   const order = list => list.filter(i => i.inReg).concat(list.filter(i => !i.inReg));
   const balance = [], minusOnly = [], plusOnly = [], okRows = [];
   all.forEach(g => {
-    const isOk = i => i.status === 'OK' || /^Отримано /.test(i.status);   // V5.26: early parcels are fine
+    const isOk = i => i.status === 'OK' || /^Отримано |^Довезено /.test(i.status);   // V5.26/V5.32: early and late parcels are fine
     const prob = order(g.items.filter(i => !isOk(i)));
     g.items.filter(isOk).forEach(i => okRows.push(i));
     if (!prob.length) return;
@@ -3105,6 +3167,16 @@ function renderReportSheet(meta, items) {
     } else (m ? minusOnly : plusOnly).push(...prob);
   });
   balance.sort((a, b) => (a.d === 0) - (b.d === 0) || byName(a, b)); // not compensated first
+  return { balance, minusOnly, plusOnly, okRows };
+}
+
+function renderReportSheet(meta, items) {
+  const F = { name: 'Calibri', sz: 12 }, BOLD = { ...F, bold: true };
+  const line = { style: 'thin', color: { rgb: 'D0D0D0' } }, dark = { style: 'thin', color: { rgb: '7F7F7F' } };
+  const st = o => Object.assign({ font: { ...F }, alignment: { vertical: 'center' } }, o || {});
+  const cell = (v, s) => ({ v, t: typeof v === 'number' ? 'n' : 's', s });
+  const H = c => (c === 2 || c === 3) ? 'center' : 'left';
+  const { balance, minusOnly, plusOnly, okRows } = groupReportItems(items);
   const comp = balance.filter(b => b.d === 0).length;
 
   const out = [], merges = [], heights = [];
@@ -3207,7 +3279,7 @@ function exportXLSX() {
       if (s.paCode) place = s.paCode;
       else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
       else if (s.place) place = s.place + '/' + (s.total || '?');
-      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Склад': getWhName(s.warehouse), 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
+      return { 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Склад': getWhName(s.warehouse), 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : s.late ? 'Довезено, недостача ' + s.late : scanEditsText(s) };
     });
     const wsLog = XLSX.utils.json_to_sheet(scanRows);
     wsLog['!cols'] = [{ wch: 20 }, { wch: 35 }, { wch: 18 }, { wch: 12 }, { wch: 14 }, { wch: 8 }, { wch: 40 }];
@@ -3245,19 +3317,13 @@ function printReport() {
   allOrders.forEach(ord => {
     const reg = rows.find(r => r.order_number === ord);
     const scan = scanMap[ord] || { fact: 0 };
-    const exp = reg ? (reg.expected_places || 0) : 0;
     const fact = scan.fact;
-    totalExp += exp;
-    totalFact += fact;
-
     const whObjX = state.warehouses.find(w => w.id === selectedReportWh);
     const isCenterX = whObjX && whObjX.type === 'center';
-    let status;
-    if (!reg) status = 'Поза реєстром';
-    else if (fact === 0) status = 'Недостача';
-    else if (!isCenterX && exp > 0 && fact < exp) status = 'Недостача';
-    else if (!isCenterX && exp > 0 && fact > exp) status = 'Надлишок';
-    else status = earlyLabel(ord) || 'OK';
+    const st = orderStatus(ord, reg, fact, isCenterX);
+    const exp = st.exp, status = st.status;
+    totalExp += exp;
+    totalFact += fact;
 
     const notes = [];
     const clientName = reg?.client_name || scan.client_name || '';
@@ -3302,9 +3368,9 @@ function printReport() {
     didParseCell: function(data) {
       if (data.section === 'body' && data.column.index === 4) {
         const v = data.cell.raw;
-        if (v === 'OK' || /^Отримано /.test(v)) data.cell.styles.textColor = [0, 150, 80];
+        if (v === 'OK' || /^Отримано |^Довезено /.test(v)) data.cell.styles.textColor = [0, 150, 80];
         else if (v === 'Надлишок') data.cell.styles.textColor = [200, 50, 50];
-        else if (v === 'Недостача') data.cell.styles.textColor = [200, 120, 0];
+        else if (/^Недостача/.test(v)) data.cell.styles.textColor = [200, 120, 0];
         else if (v === 'Поза реєстром') data.cell.styles.textColor = [200, 50, 50];
       }
     }
@@ -3479,12 +3545,14 @@ function clearSessionNow() {
   state.invoices = {};
   state.invoiceScans = [];
   state.invoicePlaces = {};
+  state.late = {};
   LS.del('registry');
   LS.del('scans');
   LS.del('registryDates');
   LS.del('invoices');
   LS.del('invoiceScans');
   LS.del('invoicePlaces');
+  LS.del('late');
   LS.del('tgSent');
   LS.del('regDateOverride');
   LS.del('first3');
@@ -3868,35 +3936,85 @@ function selectClientFromBook(c) {
   showModalSelected(c);
 }
 
-// ======================== ОТРИМАНО РАНІШЕ (V5.26) ========================
-// A parcel can arrive a day or two before its registry. The worker sees nothing of this:
-//  • evening, with the Telegram report: off-registry parcels go to the Google Sheet «Отримано раніше»;
-//  • morning, after registries are loaded: sheet rows found in the new registries are counted as
-//    received ("Отримано 26.11") and closed in the sheet.
-// Without internet nothing breaks: unsent rows wait in a local outbox and go out next time.
+// ======================== ОТРИМАНО РАНІШЕ / ДОВЕЗЕНО ПІЗНІШЕ ========================
+// The worker sees nothing of this; everything goes through the Google Sheet «Отримано раніше».
+// V5.26  early parcels: a parcel arrives before its registry →
+//   evening: off-registry parcels go to the sheet («очікує» / «вирівнювання»);
+//   morning: rows found in the new registries are counted as received ("Отримано 26.11") and closed.
+// V5.32  late parcels: a registry order does not arrive →
+//   evening: the shortage goes to the sheet («недостача»);
+//   morning: open shortages are loaded into state.late; such an order is "known" to the scanner
+//   (client, warehouse, address), so the worker just scans it; the report says "Довезено · недостача 04.12";
+//   evening: the sheet row becomes «довезено» (or keeps the places still missing).
+// V5.32  partial numbers "S......1234" (label read without the QR) are matched by the last 4 digits + client.
+// Without internet nothing breaks: unsent rows and closes wait in local outboxes and go out next time.
 function earlyLabel(ord) {
   const s = state.scans.find(x => x.order_number === ord && x.early);
   return s ? 'Отримано ' + s.early.slice(0, 5) : '';
+}
+function lateOf(ord) {
+  const s = state.scans.find(x => x.order_number === ord && x.late);
+  return s ? { date: s.late, exp: s.lateExp || 0, wh: s.warehouse } : null;
+}
+function lateLabel(ord) {   // «Клієнти» tab
+  const l = lateOf(ord);
+  if (!l) return '';
+  const got = getScanCount(ord), isC = (state.warehouses.find(w => w.id === l.wh) || {}).type === 'center';
+  return (isC || got >= l.exp) ? 'Довезено · недостача ' + l.date.slice(0, 5) : 'Недостача ' + l.date.slice(0, 5) + ' · довезено ' + got + ' з ' + l.exp;
+}
+function isPartialOrder(o) { return /^S\.+\d{4}$/.test(String(o || '')); }
+// "S......9387" + client → the one registry order of that client ending in 9387 (else null)
+function matchPartialOrder(last4, client) {
+  const want = normName(client);
+  const found = [];
+  Object.entries(state.registry).forEach(([wh, rows]) => rows.forEach(r => {
+    if (!r.order_number.endsWith(last4)) return;
+    if (normName(r.client_name) !== want && normName(reportClientName(r.client_name)) !== want) return;
+    if (!found.some(x => x.order_number === r.order_number)) found.push({ ...r, warehouse: wh });
+  }));
+  return found.length === 1 ? found[0] : null;
+}
+// the same for earlier shortages: "S......4964" + client → the one open shortage of that client ending in 4964
+function matchPartialLate(late, last4, client) {
+  const want = normName(client);
+  const found = Object.values(late).filter(l => l.order_number.endsWith(last4) &&
+    (normName(l.client_name) === want || normName(reportClientName(l.client_name)) === want));
+  return found.length === 1 ? found[0] : null;
 }
 // V5.31: through the server (the key comes from the QR налаштування)
 function earlyPost(body) {
   return api(body.action === 'add' ? 'early_add' : 'early_close', body);
 }
-// Outbox: { key: row } — rows that still have to reach the sheet
+// Outboxes: rows { key: row } and closes { key: { status, regDate } } that still have to reach the sheet
+function queueClose(keys, status, regDate) {
+  const box = LS.get('earlyCloseBox') || {};
+  keys.forEach(k => { box[k] = { status: status || 'закрито', regDate: regDate || '' }; });
+  LS.set('earlyCloseBox', box);
+}
 async function earlyOutboxFlush() {
+  if (!navigator.onLine || !getCfg()) return;
   const box = LS.get('earlyOutbox') || {};
   const rows = Object.values(box);
-  if (!rows.length || !navigator.onLine || !getCfg()) return;
   try {
-    await earlyPost({ action: 'add', rows });
-    const now = LS.get('earlyOutbox') || {};
-    rows.forEach(r => { if (now[r.key] === undefined || JSON.stringify(now[r.key]) === JSON.stringify(r)) delete now[r.key]; });
-    LS.set('earlyOutbox', now);
+    if (rows.length) {
+      await earlyPost({ action: 'add', rows });
+      const now = LS.get('earlyOutbox') || {};
+      rows.forEach(r => { if (now[r.key] === undefined || JSON.stringify(now[r.key]) === JSON.stringify(r)) delete now[r.key]; });
+      LS.set('earlyOutbox', now);
+    }
+    const cbox = LS.get('earlyCloseBox') || {};
+    const groups = {};
+    Object.entries(cbox).forEach(([k, v]) => { const g = v.status + '|' + v.regDate; (groups[g] = groups[g] || { status: v.status, regDate: v.regDate, keys: [] }).keys.push(k); });
+    for (const g of Object.values(groups)) {
+      await earlyPost({ action: 'close', keys: g.keys, regDate: g.regDate, status: g.status });
+      const now = LS.get('earlyCloseBox') || {};
+      g.keys.forEach(k => { if (now[k] && now[k].status === g.status && now[k].regDate === g.regDate) delete now[k]; });
+      LS.set('earlyCloseBox', now);
+    }
   } catch (e) {
     console.warn('Early sheet: outbox not sent', e);
   }
 }
-// Evening: collect the off-registry parcels and send them (called from exportToTelegram)
 // V5.29: a client who has a shortage in the registry → his off-registry boxes most likely ARE that order
 // under old numbers (orders merged in NAV). Such rows go to the sheet as «вирівнювання», not «очікує».
 function clientsWithShortage() {
@@ -3907,12 +4025,44 @@ function clientsWithShortage() {
   }));
   return { has: name => set.has(norm(name)) };
 }
+// V5.32: today's shortages, exactly as the report shows them; a client whose shortage is covered by
+// off-registry boxes (вирівнювання ✓ or more) has no shortage.
+function shortagesForUpload(today) {
+  const out = [];
+  state.warehouses.forEach(w => {
+    const rows = state.registry[w.id] || [];
+    if (!rows.length) return;
+    const scanMap = buildScanMap(w.id);
+    const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
+    const g = groupReportItems(reportItems(rows, scanMap, allOrders, w.type === 'center'));
+    const short = g.minusOnly.map(i => ({ i, n: Math.max(1, (i.exp || 0) - (i.fact || 0)) }));
+    g.balance.filter(b => b.d < 0).forEach(b => {   // part of it is covered by boxes under old numbers: only the rest
+      let left = -b.d;
+      b.items.filter(i => i.status === 'Недостача').forEach(i => {
+        const n = Math.min(left, (i.exp || 0) - (i.fact || 0));
+        if (n > 0) { short.push({ i, n }); left -= n; }
+      });
+    });
+    short.forEach(({ i, n }) => {
+      if (i.status !== 'Недостача' || i.late) return;
+      if (state.late && state.late[i.order]) return;   // already in the sheet as a shortage (registry loaded again)
+      const r = rows.find(x => x.order_number === i.order);
+      if (!r) return;
+      out.push({ key: today + '|' + r.order_number + '|N', date: today, order: r.order_number, wh: w.name,
+        client: reportClientName(r.client_name), places: n, status: 'недостача',
+        data: { whId: w.id, exp: i.exp || 0, city: r.delivery_city || '', address: r.delivery_address || '', regDate: state.registryDates[w.id] || '' } });
+    });
+  });
+  return out;
+}
+// Evening (called from exportToTelegram): off-registry parcels, today's shortages, delivered old shortages
 async function earlyUpload() {
   // V5.31: rows are kept in the outbox even when the phone is not configured yet
+  const today = fmtDMY(new Date());
   const short = clientsWithShortage();
   const groups = {};
   state.scans.forEach(s => {
-    if (s.early || findInRegistry(s.order_number)) return;
+    if (s.early || s.late || findInRegistry(s.order_number)) return;
     const date = fmtDMY(new Date(s.timestamp));
     const key = date + '|' + s.order_number;
     if (!groups[key]) groups[key] = { key, date, order: s.order_number, wh: getWhName(s.warehouse), client: reportClientName(s.client_name),
@@ -3921,30 +4071,95 @@ async function earlyUpload() {
   });
   const box = LS.get('earlyOutbox') || {};
   Object.values(groups).forEach(g => { g.places = g.data.length; box[g.key] = g; });
+
+  // V5.32: today's shortages; a shortage sent earlier today and found since then is closed
+  const shorts = shortagesForUpload(today);
+  shorts.forEach(r => { box[r.key] = r; });
+  const sent = LS.get('shortSent');
+  const nowKeys = shorts.map(r => r.key);
+  const resolved = (sent && sent.date === today ? sent.keys : []).filter(k => !nowKeys.includes(k));
+  resolved.forEach(k => { delete box[k]; });
+  if (resolved.length) queueClose(resolved, 'закрито', today);
+  LS.set('shortSent', { date: today, keys: nowKeys });
+
+  // V5.32: shortages of earlier days that arrived today
+  Object.values(state.late || {}).forEach(l => {
+    const got = getScanCount(l.order_number);
+    if (!got) return;
+    const isC = (state.warehouses.find(w => w.id === l.warehouse) || {}).type === 'center';
+    if (got >= l.expected_places || isC) { queueClose(l.keys, 'довезено', today); return; }
+    const keep = l.rows[0];   // the newest row: it keeps the places still missing; older copies are closed
+    box[keep.key] = { key: keep.key, date: keep.date, order: l.order_number, wh: keep.wh || getWhName(l.warehouse), client: keep.client || l.client_name,
+      places: l.expected_places - got, status: 'недостача', data: keep.data || {} };
+    const older = l.keys.filter(k => k !== keep.key);
+    if (older.length) queueClose(older, 'закрито', today);
+  });
+
   LS.set('earlyOutbox', box);
   await earlyOutboxFlush();
 }
-// Morning: after registries are loaded, count early parcels as received.
+// Morning: after registries are loaded. Also runs when the app opens.
 // V5.29: the sheet returns the last 14 days of rows, closed ones too, so the mark "Отримано …" comes back
-// after the registries are re-loaded (it lives only in the phone's scans). Also runs when the app opens.
+// after the registries are re-loaded (it lives only in the phone's scans).
 let earlySyncBusy = false;
 async function earlySync() {
   if (!getCfg() || earlySyncBusy || !navigator.onLine) return;
   earlySyncBusy = true;
   try {
     await earlyOutboxFlush();
-    const d = await api('early_list');
+    const d = await api('early_list', { late: 1 });   // V5.32: with the shortage rows
+    const rows = d.rows || [];
+
+    // 1) V5.32: open shortages of earlier days → orders the scanner knows today
+    const late = {};
+    const today = fmtDMY(new Date());
+    rows.forEach(r => {
+      if (r.status !== 'недостача' || !/^S\d{10}$/.test(r.order) || r.date === today) return;
+      const dd = (r.data && !Array.isArray(r.data)) ? r.data : {};
+      const wh = state.warehouses.find(w => w.id === dd.whId) || state.warehouses.find(w => w.name === r.wh) || state.warehouses[0];
+      const e = late[r.order] || (late[r.order] = { order_number: r.order, client_name: r.client, warehouse: wh.id, expected_places: 0,
+        delivery_city: dd.city || '', delivery_address: dd.address || '', short: r.date, keys: [], rows: [] });
+      const row = { key: r.key, date: r.date, wh: r.wh, client: r.client, data: dd };
+      // one order = one shortage; several rows of it (its registry loaded again on another day): the newest counts
+      if (!e.rows.length || dmyKey(r.date) >= dmyKey(e.rows[0].date)) { e.expected_places = Number(r.places) || 1; e.rows.unshift(row); }
+      else e.rows.push(row);
+      e.keys.push(r.key);
+      if (dmyKey(r.date) < dmyKey(e.short)) e.short = r.date;
+    });
+    state.late = late;
+    // an off-registry row in the sheet that is in fact an earlier shortage (the parcel was scanned before the
+    // scanner knew of the shortage, e.g. no internet): the shortage is delivered on that day, the row is closed
+    let healed = 0;
+    rows.forEach(row => {
+      if (/\|N$/.test(row.key) || (row.status !== 'очікує' && row.status !== 'вирівнювання')) return;
+      const l = late[row.order] || (isPartialOrder(row.order) ? matchPartialLate(late, row.order.slice(-4), row.client) : null);
+      if (!l || dmyKey(row.date) <= dmyKey(l.short) || (Number(row.places) || 1) < l.expected_places) return;
+      queueClose(l.keys, 'довезено', row.date);
+      queueClose([row.key], 'закрито', row.date);
+      delete late[l.order_number];
+      healed++;
+    });
+    // scans of these orders made before this sync (no internet in the morning) are late deliveries too
+    state.scans.forEach(s => {
+      const l = late[s.order_number];
+      if (!l || s.early || s.late || findInTodayRegistry(s.order_number)) return;
+      Object.assign(s, { client_name: l.client_name, warehouse: l.warehouse, late: l.short, lateExp: l.expected_places, latePickup: isPickupRow(l) });
+    });
+
+    // 2) early parcels found in today's registries (full number, or V5.32 partial number + client)
     const close = {};   // regDate -> [keys]
     let added = 0;
-    (d.rows || []).forEach(row => {
-      const reg = findInRegistry(row.order);
+    rows.forEach(row => {
+      if (/\|N$/.test(row.key) || row.status === 'недостача' || row.status === 'довезено') return;
+      let reg = findInTodayRegistry(row.order);
+      if (!reg && isPartialOrder(row.order)) reg = matchPartialOrder(row.order.slice(-4), row.client);
       if (!reg) return;
       const regDate = state.registryDates[reg.warehouse] || '';
       if (regDate && dmyKey(regDate) < dmyKey(row.date)) return;   // registry is older than the parcel
-      if (!state.scans.some(x => x.order_number === row.order && x.early)) {
-        const data = (row.data && row.data.length) ? row.data : Array.from({ length: row.places || 1 }, () => ({}));
+      if (!state.scans.some(x => x.order_number === reg.order_number && x.early)) {
+        const data = (Array.isArray(row.data) && row.data.length) ? row.data : Array.from({ length: row.places || 1 }, () => ({}));
         data.forEach(p => {
-          state.scans.push({ order_number: row.order, client_name: reg.client_name, warehouse: reg.warehouse,
+          state.scans.push({ order_number: reg.order_number, client_name: reg.client_name, warehouse: reg.warehouse,
             place: p.place || null, total: p.total || reg.expected_places || null, manual: false, expected: reg.expected_places,
             rawQR: p.rawQR || '', paCode: p.paCode || '', early: row.date, timestamp: Date.now() });
           added++;
@@ -3952,8 +4167,11 @@ async function earlySync() {
       }
       if (row.status !== 'закрито') (close[regDate] = close[regDate] || []).push(row.key);
     });
-    if (added) { saveState(); updateImportStats(); if (currentPage === 'clients') renderClients(); if (currentPage === 'report') renderReport(); }
+    saveState();
+    updateImportStats();
+    if (added) { if (currentPage === 'clients') renderClients(); if (currentPage === 'report') renderReport(); }
     for (const [regDate, keys] of Object.entries(close)) await earlyPost({ action: 'close', keys, regDate });
+    if (healed) await earlyOutboxFlush();
   } catch (e) {
     console.warn('Early sheet sync failed', e);
   } finally {
@@ -3975,7 +4193,7 @@ function scanLogRow(s) {
   if (s.paCode) place = s.paCode;
   else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
   else if (s.place) place = s.place + '/' + (s.total || '?');
-  return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : scanEditsText(s) };
+  return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : s.late ? 'Довезено, недостача ' + s.late : scanEditsText(s) };
 }
 function buildCombinedReportBlob() {
   const date = new Date().toLocaleDateString('uk-UA');
@@ -4028,6 +4246,9 @@ function buildNotificationBlob() {
       }
     });
   });
+
+  // V5.32: an earlier shortage delivered today — the pickup client has not got it yet
+  state.scans.forEach(s => { if (s.late && s.latePickup && s.client_name) clientSet.add(String(s.client_name).trim()); });
 
   if (!clientSet.size) return null;
 
