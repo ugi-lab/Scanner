@@ -255,6 +255,11 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
   .hold-btn { position: relative; overflow: hidden; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
   .hold-btn .hold-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255,77,77,0.55); pointer-events: none; }
   .hold-btn .hold-label { position: relative; pointer-events: none; color: #fff; }
+  /* V5.33: registry loading — the button itself becomes a progress bar */
+  .load-btn { position: relative; overflow: hidden; }
+  .load-btn .load-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent); pointer-events: none; transition: width .15s linear; }
+  .load-btn .load-label { position: relative; pointer-events: none; }
+  .load-btn.loading { background: rgba(0,212,170,0.18); color: #fff; }
   #modal-reg-gate .gate-text, #modal-first3 .gate-text { font-size: 21px; font-weight: 800; color: var(--red); text-align: center; line-height: 1.3; margin: 4px 0 10px; text-transform: uppercase; }
   #modal-reg-gate .gate-sub, #modal-first3 .gate-sub { font-size: 14px; color: var(--text); text-align: center; margin-bottom: 18px; line-height: 1.45; }
   #session-date.bad { color: var(--red) !important; font-weight: 700; }
@@ -834,7 +839,7 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
   <p class="section-title" style="margin-top:16px">Імпорт</p>
   <div class="card">
     <div style="display:flex;gap:8px">
-      <button class="btn btn-primary" style="flex:1;padding:12px 8px" onclick="drivePickFile()">📥 Завантажити реєстри з Drive</button>
+      <button class="btn btn-primary load-btn" id="btn-drive" style="flex:1;padding:12px 8px" onclick="drivePickFile()"><span class="load-fill"></span><span class="load-label">📥 Завантажити реєстри з Drive</span></button>
     </div>
     <div class="imported-list" id="imported-list"></div>
   </div>
@@ -1302,7 +1307,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.32';
+const APP_VERSION = 'V5.33';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -3696,22 +3701,58 @@ function dmyKey(d) { const p = String(d || '').split('.'); return p.length === 3
 function escHtml(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
 
 let driveBusy = false;
+// V5.33: progress on the button. Google does not report how far it is, so the bar goes by time:
+// ~90% over the duration of the previous load, then creeps towards 98% until the files arrive.
+const DRIVE_LABEL = '📥 Завантажити реєстри з Drive';
+let driveProg = null;
+function driveProgressStart() {
+  const btn = document.getElementById('btn-drive');
+  if (!btn) return;
+  const T = Math.min(60000, Math.max(3000, Number(LS.get('driveLoadMs')) || 10000));
+  const t0 = Date.now();
+  const fill = btn.querySelector('.load-fill'), label = btn.querySelector('.load-label');
+  const show = p => { fill.style.width = p + '%'; label.textContent = 'Завантажую реєстри… ' + Math.floor(p) + '%'; };
+  btn.classList.add('loading');
+  show(0);
+  driveProg = { t0, show, timer: setInterval(() => {
+    const t = Date.now() - t0;
+    show(t < T ? 90 * t / T : 90 + 8 * (1 - Math.exp(-(t - T) / T)));
+  }, 150) };
+}
+async function driveProgressDone(ok) {
+  if (!driveProg) return;
+  clearInterval(driveProg.timer);
+  if (ok) {
+    const ms = Date.now() - driveProg.t0, old = Number(LS.get('driveLoadMs')) || ms;
+    LS.set('driveLoadMs', Math.round((old + ms) / 2));
+    driveProg.show(100);
+    await new Promise(r => setTimeout(r, 300));
+  }
+  driveProg = null;
+  const btn = document.getElementById('btn-drive');
+  if (!btn) return;
+  btn.classList.remove('loading');
+  btn.querySelector('.load-fill').style.width = '0';
+  btn.querySelector('.load-label').textContent = DRIVE_LABEL;
+}
 async function drivePickFile() {
   if (driveBusy) return;
   if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
   if (!navigator.onLine) { toast('⚠️ Немає інтернету'); return; }
   driveBusy = true;
-  toast('⏳ Завантажую реєстри з Drive...');
+  driveProgressStart();
   try {
     let files;
     try { files = (await api('drive')).files || []; }
     catch (e) {
+      await driveProgressDone(false);
       console.warn('Drive via server failed', e);
       if (e.code === 'key') openSetup('Ключ телефону застарів.');
       else toast('❌ Не вдалось завантажити реєстри: ' + apiErrText(e));
       return;
     }
 
+    await driveProgressDone(true);
     const candidates = files.filter(f => !isClientBookName(f.name));
     if (!candidates.length) { toast('⚠️ У папці Drive немає реєстрів'); return; }
 
@@ -3731,6 +3772,7 @@ async function drivePickFile() {
     }
     showDriveCheck(items);
   } finally {
+    await driveProgressDone(false);   // in case of an unexpected error: the button comes back
     driveBusy = false;
   }
 }
