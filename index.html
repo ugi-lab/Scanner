@@ -1307,7 +1307,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.33';
+const APP_VERSION = 'V5.34';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -2048,6 +2048,8 @@ function processScan(raw, forced = false, isManual = false) {
 
 // ---------- Delivery hint (V5.21) ----------
 function isPickupRow(r) { return !!(r.delivery_city && r.delivery_city.toUpperCase().includes('УЖГОРОД СКЛАД')); }
+// V5.34: «УЖГОРОД АВТОСТАНЦІЯ» — goes to the bus station (sent by minibus)
+function isBusRow(r) { return !!(r.delivery_city && /АВТОСТАНЦ/i.test(r.delivery_city)); }
 // Real address only: empty, "вул." / "вул. " alone are ignored; short village names ("Минай") are kept
 function cleanAddress(a) {
   const addr = String(a || '').trim();
@@ -2058,12 +2060,14 @@ function cleanAddress(a) {
 function deliveryTextFor(r) {
   const addr = cleanAddress(r.delivery_address);
   if (isPickupRow(r)) return '🏠 САМОВИВІЗ' + (addr ? ' · 📍 ' + addr : '');
+  if (isBusRow(r)) return '🚌 АВТОВОКЗАЛ' + (addr ? ' · 📍 ' + addr : '');
   return addr ? '📍 ' + addr : '';
 }
+function deliveryType(t) { return t.startsWith('🏠') ? 'pickup' : t.startsWith('🚌') ? 'bus' : 'address'; }
 function deliveryInfoFor(reg) {
   if (!reg) return null;
   const t = deliveryTextFor(reg);
-  return t ? { type: isPickupRow(reg) ? 'pickup' : 'address', text: t } : null;
+  return t ? { type: deliveryType(t), text: t } : null;
 }
 // Order not in the registry: take the client's other orders of today
 function deliveryInfoForClient(name) {
@@ -2075,7 +2079,7 @@ function deliveryInfoForClient(name) {
     if (t && !opts.some(o => o.toLowerCase() === t.toLowerCase())) opts.push(t);
   }));
   if (!opts.length) return null;
-  if (opts.length === 1) return { type: opts[0].startsWith('🏠') ? 'pickup' : 'address', text: opts[0] };
+  if (opts.length === 1) return { type: deliveryType(opts[0]), text: opts[0] };
   return { type: 'address', text: 'Різні адреси: ' + opts.join(' · ') };
 }
 
@@ -2100,10 +2104,12 @@ function showStatus(color, label, clientName, orderNum, fact, place, total, expe
   const di = document.getElementById('delivery-info');
   if (deliveryInfo) {
     di.style.display = 'block';
-    di.style.background = deliveryInfo.type === 'pickup'
-      ? 'rgba(255,149,0,0.15)' : 'rgba(0,153,255,0.12)';
-    di.style.color = deliveryInfo.type === 'pickup' ? 'var(--orange)' : 'var(--blue)';
-    di.style.border = '1px solid ' + (deliveryInfo.type === 'pickup' ? 'var(--orange)' : 'var(--blue)');
+    // самовивіз — orange, автовокзал — violet (V5.34), address — blue
+    const dc = { pickup: ['rgba(255,149,0,0.15)', 'var(--orange)'], bus: ['rgba(190,120,255,0.15)', '#c38bff'] }[deliveryInfo.type]
+      || ['rgba(0,153,255,0.12)', 'var(--blue)'];
+    di.style.background = dc[0];
+    di.style.color = dc[1];
+    di.style.border = '1px solid ' + dc[1];
     di.textContent = deliveryInfo.text;
   } else {
     di.style.display = 'none';
