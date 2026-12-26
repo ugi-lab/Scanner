@@ -53,32 +53,6 @@ loadScript2('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
              'https://unpkg.com/xlsx-js-style@1.2.0/dist/xlsx.bundle.js']);
 });
 </script>
-<script>
-// Load jsPDF + autoTable for PDF export
-function loadScript3(url, onload, onerror) {
-  var s = document.createElement('script');
-  s.src = url;
-  s.onload = onload;
-  s.onerror = onerror || function(){};
-  document.head.appendChild(s);
-}
-window.jsPDFReady = false;
-loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', function() {
-  loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js', function() {
-    window.jsPDFReady = true;
-  }, function() {
-    loadScript3('https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.2/dist/jspdf.plugin.autotable.min.js', function() {
-      window.jsPDFReady = true;
-    });
-  });
-}, function() {
-  loadScript3('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js', function() {
-    loadScript3('https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.2/dist/jspdf.plugin.autotable.min.js', function() {
-      window.jsPDFReady = true;
-    });
-  });
-});
-</script>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&family=Noto+Sans:wght@400;500;600;700&display=swap');
 
@@ -864,21 +838,6 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
     </div>
     <div class="client-name" id="client-name" style="text-transform:uppercase;letter-spacing:0.03em">—</div>
     <div class="order-num" id="order-num" style="font-size:13px;margin-top:2px;margin-bottom:8px"></div>
-    <div class="count-row" id="count-row" style="display:none">
-      <div class="count-box">
-        <div class="count-num" id="count-fact">0</div>
-        <div class="count-lbl">ФАКТ</div>
-      </div>
-      <div class="count-sep">/</div>
-      <div class="count-box">
-        <div class="count-num" id="count-exp">?</div>
-        <div class="count-lbl">EXPECTED</div>
-      </div>
-      <div class="count-box" id="place-box" style="display:none">
-        <div class="count-num" id="place-xy"></div>
-        <div class="count-lbl">МІСЦЕ</div>
-      </div>
-    </div>
     <div id="delivery-info" style="display:none;margin-top:8px;padding:8px 12px;border-radius:8px;font-size:13px;font-weight:700"></div>
     <div class="warning-banner" id="warning-banner">
       <span>⚠️</span>
@@ -981,8 +940,8 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
         <tr>
           <th>Клієнт</th>
           <th>№ замовлення</th>
-          <th>Exp</th>
-          <th>Fact</th>
+          <th>Очік.</th>
+          <th>Прийн.</th>
           <th>Статус</th>
         </tr>
       </thead>
@@ -1013,42 +972,10 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
     <input type="file" id="csv-input" accept=".xlsx,.xls,.csv" multiple style="display:none" onchange="handleFiles(this.files)">
   </div>
 
-  <p class="section-title" style="margin-top:16px">Склади</p>
-  <div class="card">
-    <div class="warehouses-list" id="warehouses-list"></div>
-    <div style="display:flex;gap:8px;margin-top:10px">
-      <input type="text" id="new-wh-name" placeholder="Назва складу" style="flex:1;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;">
-      <select id="new-wh-type" style="background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:8px;font-size:13px;">
-        <option value="normal">Звичайний</option>
-        <option value="center">Центр (без expected)</option>
-      </select>
-      <button class="btn btn-primary" onclick="addWarehouse()">+</button>
-    </div>
-  </div>
-
-  <p class="section-title" style="margin-top:16px">Маппінг колонок CSV</p>
-  <div class="card">
-    <p style="font-size:12px;color:var(--text2);margin-bottom:12px">Введіть можливі назви колонок через кому</p>
-    <div class="column-map-row">
-      <label>order_number</label>
-      <input type="text" id="col-order" placeholder="order_number, номер, order">
-    </div>
-    <div class="column-map-row">
-      <label>client_name</label>
-      <input type="text" id="col-client" placeholder="client_name, клієнт, name">
-    </div>
-    <div class="column-map-row">
-      <label>expected_places</label>
-      <input type="text" id="col-places" placeholder="expected_places, місця, qty">
-    </div>
-    <button class="btn btn-primary" style="margin-top:8px" onclick="saveColMap()">Зберегти</button>
-  </div>
-
   <p class="section-title" style="margin-top:16px">База клієнтів</p>
   <div class="card">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
       <span id="clientbook-stat" style="font-size:12px;color:var(--text2)">Не завантажено</span>
-      <button class="btn btn-secondary" onclick="loadClientBookFromDrive()" style="font-size:12px;padding:6px 10px">📥 З Drive</button>
     </div>
   </div>
 
@@ -1197,9 +1124,6 @@ loadScript3('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
            onkeydown="if(event.key==='Enter'){invManualScan();event.preventDefault();}">
     <button class="btn btn-secondary" onclick="invManualScan()">✓</button>
   </div>
-  <div style="font-size:11px;color:var(--text2);margin:-6px 0 12px;text-align:center">
-    Поле автоматично приймає введення від сканера штрихкодів
-  </div>
 
   <!-- Recent scans -->
   <p class="section-title">Останні сканування</p>
@@ -1307,7 +1231,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.35';
+const APP_VERSION = 'V5.36';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1791,7 +1715,7 @@ function checkDateConsistency() {
   updateSessionDate();
   const sd = document.getElementById('session-date');
   sd.classList.toggle('bad', pr.length > 0);
-  if (pr.length && sd.textContent) sd.textContent = '⚠ ' + sd.textContent.replace(/^[^,]+,\s*/, '') + ' · старий';
+  if (pr.length && sd.textContent) sd.textContent = '⚠ ' + sd.textContent.replace(/\s*\(.*\)$/, '') + ' · старий';
 }
 
 // ---------- First 3 orders of the session off-registry (V5.23) ----------
@@ -1838,10 +1762,10 @@ function updateSessionDate() {
   const parts = mainDate.split('.');
   if (parts.length === 3) {
     const d = new Date(parseInt(parts[2]), parseInt(parts[1])-1, parseInt(parts[0]));
-    const days = ['Неділя','Понеділок','Вівторок','Середа','Четвер','П\'ятниця','Субота'];
-    el.textContent = days[d.getDay()] + ', ' + mainDate;
+    const days = ['неділя','понеділок','вівторок','середа','четвер','п\'ятниця','субота'];
+    el.textContent = 'Реєстр за ' + mainDate.slice(0, 5) + ' (' + days[d.getDay()] + ')';   // V5.36: not today's date
   } else {
-    el.textContent = mainDate;
+    el.textContent = 'Реєстр за ' + mainDate;
   }
 }
 
@@ -2114,22 +2038,6 @@ function showStatus(color, label, clientName, orderNum, fact, place, total, expe
   } else {
     di.style.display = 'none';
   }
-
-  const countRow = document.getElementById('count-row');
-  if (fact !== null) {
-    countRow.style.display = 'flex';
-    document.getElementById('count-fact').textContent = fact;
-    document.getElementById('count-exp').textContent = expected || '?';
-    const placeBox = document.getElementById('place-box');
-    if (place && total) {
-      placeBox.style.display = 'block';
-      document.getElementById('place-xy').textContent = place + '/' + total;
-    } else {
-      placeBox.style.display = 'none';
-    }
-  } else {
-    countRow.style.display = 'none';
-  }
 }
 
 function renderRecentScans() {
@@ -2180,7 +2088,7 @@ async function startCamera() {
     // setInterval — надійніше за requestAnimationFrame на Android Chrome
     scanTimer = setInterval(scanLoop, 200);
   } catch(e) {
-    toast('❌ Камера недоступна: ' + e.message);
+    toast(camErrText(e));
   }
 }
 
@@ -3102,8 +3010,8 @@ function renderReportTable() {
 
   document.getElementById('report-stats').innerHTML = `
     <div class="stat-box"><div class="stat-val">${allOrders.size}</div><div class="stat-lbl">Замовлень</div></div>
-    <div class="stat-box"><div class="stat-val">${totalExp}</div><div class="stat-lbl">Expected</div></div>
-    <div class="stat-box"><div class="stat-val">${totalFact}</div><div class="stat-lbl">Fact</div></div>
+    <div class="stat-box"><div class="stat-val">${totalExp}</div><div class="stat-lbl">Очікувалось</div></div>
+    <div class="stat-box"><div class="stat-val">${totalFact}</div><div class="stat-lbl">Прийнято</div></div>
   `;
 }
 
@@ -3280,125 +3188,10 @@ function exportXLSX() {
   telegramInBackground();
 }
 
-function printReport() {
-  if (!window.jsPDFReady) {
-    toast('⏳ PDF-бібліотека завантажується, спробуй ще раз...');
-    return;
-  }
-
-  const whName = getWhName(selectedReportWh);
-  const date = new Date().toLocaleDateString('uk-UA');
-
-  // Collect table data
-  const rows = state.registry[selectedReportWh] || [];
-  const scans = state.scans.filter(s => s.warehouse === selectedReportWh);
-  const scanMap = {};
-  scans.forEach(s => {
-    if (!scanMap[s.order_number]) scanMap[s.order_number] = { fact: 0, client_name: s.client_name };
-    scanMap[s.order_number].fact++;
-  });
-
-  const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
-  const tableRows = [];
-  let totalExp = 0, totalFact = 0;
-
-  allOrders.forEach(ord => {
-    const reg = rows.find(r => r.order_number === ord);
-    const scan = scanMap[ord] || { fact: 0 };
-    const fact = scan.fact;
-    const whObjX = state.warehouses.find(w => w.id === selectedReportWh);
-    const isCenterX = whObjX && whObjX.type === 'center';
-    const st = orderStatus(ord, reg, fact, isCenterX);
-    const exp = st.exp, status = st.status;
-    totalExp += exp;
-    totalFact += fact;
-
-    const notes = [];
-    const clientName = reg?.client_name || scan.client_name || '';
-    if (state.twoAddr.some(n => clientName.toLowerCase().includes(n.toLowerCase()))) notes.push('2 адреси');
-
-    tableRows.push([
-      clientName || '—',
-      ord,
-      exp || '—',
-      fact,
-      status
-    ]);
-  });
-
-  const { jsPDF } = window.jspdf;
-  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-
-  // Title
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
-  doc.text('Zvit pryiomu tovaru — ' + whName, 14, 15);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
-  doc.text('Data: ' + date, 14, 22);
-  doc.text('Zamovlen: ' + allOrders.size + '   Ochikuvano: ' + totalExp + '   Fakt: ' + totalFact, 14, 28);
-
-  // Table
-  doc.autoTable({
-    head: [['Клієнт', '№ замовлення', 'Exp', 'Fact', 'Статус']],
-    body: tableRows,
-    startY: 33,
-    styles: { font: 'helvetica', fontSize: 9, cellPadding: 2 },
-    headStyles: { fillColor: [40, 50, 60], textColor: 255, fontStyle: 'bold' },
-    columnStyles: {
-      0: { cellWidth: 60 },
-      1: { cellWidth: 35, font: 'courier' },
-      2: { cellWidth: 15, halign: 'center' },
-      3: { cellWidth: 15, halign: 'center' },
-      4: { cellWidth: 30 },
-      5: { cellWidth: 40 }
-    },
-    didParseCell: function(data) {
-      if (data.section === 'body' && data.column.index === 4) {
-        const v = data.cell.raw;
-        if (v === 'OK' || /^Отримано |^Довезено /.test(v)) data.cell.styles.textColor = [0, 150, 80];
-        else if (v === 'Надлишок') data.cell.styles.textColor = [200, 50, 50];
-        else if (/^Недостача/.test(v)) data.cell.styles.textColor = [200, 120, 0];
-        else if (v === 'Поза реєстром') data.cell.styles.textColor = [200, 50, 50];
-      }
-    }
-  });
-
-  // Signatures
-  const finalY = doc.lastAutoTable.finalY + 15;
-  if (finalY < 185) {
-    doc.setFontSize(9);
-    doc.line(14, finalY + 8, 74, finalY + 8);
-    doc.text('Pidpys pratsivnyka', 14, finalY + 12);
-    doc.line(100, finalY + 8, 160, finalY + 8);
-    doc.text('Pidpys zaviduvach', 100, finalY + 12);
-  }
-
-  const filename = 'zvit_' + whName.replace(/[^a-zA-Z0-9а-яА-ЯіІїЇ]/g, '_') + '_' + date.replace(/\./g, '-') + '.pdf';
-  doc.save(filename);
-  toast('✅ PDF збережено: ' + filename);
-}
-
 // ======================== SETTINGS ========================
 function renderSettings() {
   updateClientBookStat();
   renderConnStatus();
-  // Warehouses
-  const el = document.getElementById('warehouses-list');
-  el.innerHTML = state.warehouses.map((w,i) => `
-    <div class="wh-item">
-      <div class="wh-item-left">
-        <div>
-          <div class="wh-item-name">${w.name}</div>
-          <div class="wh-item-type">${w.type === 'center' ? 'Центр (без expected)' : 'Звичайний'}</div>
-        </div>
-      </div>
-      <div class="wh-item-actions">
-        <button onclick="removeWarehouse(${i})">✕</button>
-      </div>
-    </div>
-  `).join('');
-
   // Two-address
   const ta = document.getElementById('two-addr-list');
   ta.innerHTML = state.twoAddr.length ? state.twoAddr.map((n,i) => `
@@ -3408,33 +3201,8 @@ function renderSettings() {
     </div>
   `).join('') : '<div style="color:var(--text2);font-size:13px;margin-bottom:8px">Список порожній</div>';
 
-  // Col map
-  document.getElementById('col-order').value = state.colMap.order.join(', ');
-  document.getElementById('col-client').value = state.colMap.client.join(', ');
-  document.getElementById('col-places').value = state.colMap.places.join(', ');
 }
 
-function addWarehouse() {
-  const name = document.getElementById('new-wh-name').value.trim();
-  const type = document.getElementById('new-wh-type').value;
-  if (!name) return;
-  const id = name.toLowerCase().replace(/\s+/g, '_');
-  if (state.warehouses.find(w => w.id === id)) { toast('Склад вже існує'); return; }
-  state.warehouses.push({ id, name, type });
-  saveState();
-  renderSettings();
-  populateWarehouseSelects();
-  document.getElementById('new-wh-name').value = '';
-  toast('✅ Склад додано');
-}
-
-function removeWarehouse(i) {
-  if (!confirm('Видалити склад?')) return;
-  state.warehouses.splice(i, 1);
-  saveState();
-  renderSettings();
-  populateWarehouseSelects();
-}
 
 function addTwoAddr() {
   const name = document.getElementById('new-two-addr').value.trim();
@@ -3453,15 +3221,6 @@ function removeTwoAddr(i) {
   renderSettings();
 }
 
-function saveColMap() {
-  state.colMap = {
-    order: document.getElementById('col-order').value.split(',').map(s => s.trim()).filter(Boolean),
-    client: document.getElementById('col-client').value.split(',').map(s => s.trim()).filter(Boolean),
-    places: document.getElementById('col-places').value.split(',').map(s => s.trim()).filter(Boolean)
-  };
-  saveState();
-  toast('✅ Збережено');
-}
 
 // ======================== SESSION ========================
 // Signature of the receiving scans — changes on any new scan, edit or deletion
@@ -3583,13 +3342,23 @@ async function api(action, payload) {
   if (!d.ok) { const e = new Error(d.error || 'server error'); e.code = d.error; throw e; }
   return d;
 }
+// V5.36: camera errors in plain words, the action first (the technical text goes to the console)
+function camErrText(e, retry) {
+  console.warn('Camera', e);
+  const n = (e && e.name) || '';
+  retry = retry || 'натисніть «Запустити»';
+  if (n === 'NotAllowedError' || n === 'SecurityError') return '📷 Дозвольте доступ до камери в налаштуваннях браузера';
+  if (n === 'NotReadableError' || n === 'AbortError' || n === 'TrackStartError') return '📷 Закрийте інші програми з камерою і ' + retry;
+  return '📷 Камера не запустилась — ' + retry + ' ще раз';
+}
 function apiErrText(e) {
   const c = e && e.code;
   if (c === 'nocfg') return 'телефон не налаштовано — відскануйте QR налаштування';
   if (c === 'key') return 'ключ телефону застарів — відскануйте новий QR налаштування';
   if (c && /^setup/.test(c)) return 'сервер не налаштовано: ' + String(c).replace(/^setup:\s*/, '');
   if (!navigator.onLine) return 'немає інтернету';
-  return 'немає зв\'язку з сервером (' + ((e && e.message) || e) + ')';
+  console.warn('Server', e);
+  return 'немає зв\'язку з сервером. Спробуйте ще раз за хвилину';
 }
 function b64ToArrayBuffer(b64) {
   const bin = atob(b64);
@@ -3637,7 +3406,7 @@ async function openSetup(reason) {
     await v.play();
     setupTimer = setInterval(setupTick, 250);
   } catch (e) {
-    sub.textContent = (reason ? reason + ' ' : '') + '❌ Камера недоступна: ' + e.message;
+    sub.textContent = (reason ? reason + ' ' : '') + camErrText(e, 'відкрийте «QR налаштування»');
   }
 }
 function setupTick() {
@@ -3827,18 +3596,6 @@ async function fetchClientBookBuf() {
   const d = await api('clients');
   return d.file ? b64ToArrayBuffer(d.file.b64) : null;
 }
-async function loadClientBookFromDrive() {
-  if (!getCfg()) { openSetup('Телефон ще не налаштовано.'); return; }
-  toast('⏳ Завантажую базу клієнтів...');
-  try {
-    const buf = await fetchClientBookBuf();
-    if (!buf) { toast('❌ Файл Клієнти.xlsx не знайдено в папці Drive'); return; }
-    importClientBook(buf);
-  } catch(e) {
-    toast('❌ ' + apiErrText(e));
-  }
-}
-
 function parseClientBook(buf) {
   const wb = XLSX.read(buf, { type: 'array' });
   const ws = wb.Sheets[wb.SheetNames[0]];
@@ -4384,7 +4141,7 @@ function beep(type) {
     g.connect(ctx.destination);
     if (type === 'success') { o.frequency.value = 880; g.gain.value = 0.8; }
     else if (type === 'info') { o.frequency.value = 660; g.gain.value = 0.7; }
-    else if (type === 'error') { o.frequency.value = 220; g.gain.value = 0.9; }
+    else if (type === 'error') { o.frequency.value = 220; g.gain.value = 0.9; try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) {} }   // V5.36
     else if (type === 'warn') { o.frequency.value = 550; g.gain.value = 0.7; }
     o.start();
     g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
@@ -4655,7 +4412,7 @@ async function startInvCamera() {
       document.getElementById('inv-cam-msg').textContent = '⚠️ Автосканування недоступне у цьому браузері. Використовуй USB/BT сканер або ввід вручну.';
       stopInvCamera();
     }
-  } catch(e) { toast('❌ Камера: ' + e.message); }
+  } catch(e) { toast(camErrText(e, 'натисніть «Камера»')); }
 }
 
 function stopInvCamera() {
