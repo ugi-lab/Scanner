@@ -237,8 +237,8 @@ loadScript2('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
   #modal-reg-gate .gate-text, #modal-first3 .gate-text { font-size: 21px; font-weight: 800; color: var(--red); text-align: center; line-height: 1.3; margin: 4px 0 10px; text-transform: uppercase; }
   #modal-reg-gate .gate-sub, #modal-first3 .gate-sub { font-size: 14px; color: var(--text); text-align: center; margin-bottom: 18px; line-height: 1.45; }
   #session-date.bad { color: var(--red) !important; font-weight: 700; }
-  #modal-clear-warn .clear-warn-text { font-size: 22px; font-weight: 800; color: var(--red); text-align: center; line-height: 1.25; margin: 6px 0 18px; text-transform: uppercase; }
-  #modal-clear-warn .clear-warn-sub { font-size: 13px; color: var(--text2); text-align: center; margin-bottom: 16px; }
+  #modal-clear-warn .clear-warn-text, #modal-newday .clear-warn-text { font-size: 22px; font-weight: 800; color: var(--red); text-align: center; line-height: 1.25; margin: 6px 0 18px; text-transform: uppercase; }
+  #modal-clear-warn .clear-warn-sub, #modal-newday .clear-warn-sub { font-size: 13px; color: var(--text2); text-align: center; margin-bottom: 16px; }
   .btn-full { width: 100%; }
 
   .imported-list { margin-top: 10px; }
@@ -1015,6 +1015,19 @@ loadScript2('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
   </div>
 </div>
 
+<!-- ======================== NEW DAY: YESTERDAY'S REPORT NOT SENT (V5.37) ======================== -->
+<div class="modal-overlay" id="modal-newday">
+  <div class="modal">
+    <div class="clear-warn-text" id="newday-text">⚠ Звіт не надіслано</div>
+    <div class="clear-warn-sub">Нові реєстри завантажаться після відправки звіту.</div>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <button class="btn btn-primary btn-full" id="btn-newday-send" style="padding:14px">✈️ Надіслати звіт і завантажити</button>
+      <button class="btn btn-danger btn-full hold-btn" id="btn-newday-force" style="padding:14px"><span class="hold-fill"></span><span class="hold-label">Все одно завантажити (утримуй 2 с)</span></button>
+      <button class="btn btn-secondary btn-full" id="btn-newday-cancel" style="padding:14px">Скасувати</button>
+    </div>
+  </div>
+</div>
+
 <!-- ======================== REGISTRY DATE GATE (V5.23) ======================== -->
 <div class="modal-overlay" id="modal-reg-gate">
   <div class="modal">
@@ -1231,7 +1244,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.36';
+const APP_VERSION = 'V5.37';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1421,8 +1434,11 @@ function importExcel(file) {
     try {
       const reg = parseRegistryBuffer(e.target.result);
       if (reg.error) { toast('❌ ' + reg.error + ': ' + file.name); return; }
-      if (reg.whId) { applyRecords(reg.records, reg.whId, file.name, reg.fileDate); earlySync(); }
-      else askWarehouse(file.name).then(w => { if (w) { applyRecords(reg.records, w, file.name, reg.fileDate); earlySync(); } else toast('⚠️ Скасовано: ' + file.name); });
+      newDayGuard([reg.fileDate]).then(go => {   // V5.37
+        if (!go) return;
+        if (reg.whId) { applyRecords(reg.records, reg.whId, file.name, reg.fileDate); earlySync(); }
+        else askWarehouse(file.name).then(w => { if (w) { applyRecords(reg.records, w, file.name, reg.fileDate); earlySync(); } else toast('⚠️ Скасовано: ' + file.name); });
+      });
     } catch (err) { toast('❌ Помилка Excel: ' + err.message); console.error(err); }
   };
   reader.readAsArrayBuffer(file);
@@ -1688,7 +1704,7 @@ function showRegGate() {
   document.getElementById('reg-gate-text').textContent = none ? '⛔ Реєстри не завантажені' : '⛔ Реєстр не той';
   document.getElementById('reg-gate-sub').innerHTML = none
     ? 'Потрібні реєстри за <b>' + exp + '</b>.<br>Завантаж їх на вкладці «Імпорт».'
-    : pr.map(x => '<b>' + x.text + '</b>').join('<br>') + '<br>Потрібен за <b>' + exp + '</b>.<br><br>Очисти сесію і завантаж нові реєстри.';
+    : pr.map(x => '<b>' + x.text + '</b>').join('<br>') + '<br>Потрібен за <b>' + exp + '</b>.<br><br>Завантаж нові реєстри на вкладці «Імпорт».';
   document.getElementById('modal-reg-gate').classList.add('show');
 }
 function closeRegGate() { document.getElementById('modal-reg-gate').classList.remove('show'); }
@@ -3284,7 +3300,7 @@ function setupHoldButton(el, ms, onDone) {
   el.addEventListener('contextmenu', e => e.preventDefault());
 }
 
-function clearSessionNow() {
+function clearSessionNow(silent) {   // silent (V5.37): new day, yesterday's report was sent
   closeClearWarn();
   state.registry = {};
   state.scans = [];
@@ -3313,7 +3329,54 @@ function clearSessionNow() {
   renderRecentScans();
   showStatus('idle', 'Очікування сканування', '—', '', null, null, null, null);
   document.getElementById('warning-banner').classList.remove('show');
-  toast('🗑 Сесію очищено');
+  if (silent !== true) toast('🗑 Сесію очищено');
+}
+
+// ======================== NEW DAY (V5.37) ========================
+// The day the scans were made: the report and the sheet rows carry it, also when sent next morning.
+function sessionDay() {
+  const cnt = {};
+  state.scans.forEach(s => { if (!s.early) { const d = fmtDMY(new Date(s.timestamp)); cnt[d] = (cnt[d] || 0) + 1; } });
+  const best = Object.entries(cnt).sort((a, b) => b[1] - a[1] || dmyKey(b[0]).localeCompare(dmyKey(a[0])))[0];
+  return best ? best[0] : fmtDMY(new Date());
+}
+// Is the phone still holding an earlier day? Scans of an earlier day, or (nothing scanned) registries
+// older than the ones being loaded. A registry added during the day does not count.
+function sessionIsOld(incomingDates) {
+  const today = fmtDMY(new Date());
+  if (state.scans.some(s => !s.early && fmtDMY(new Date(s.timestamp)) !== today)) return true;
+  const have = Object.values(state.registryDates).filter(Boolean).map(dmyKey);
+  const inc = (incomingDates || []).filter(Boolean).map(dmyKey).sort();
+  if (!have.length || !inc.length) return false;
+  const newest = inc[inc.length - 1];
+  return have.every(d => d < newest);
+}
+// Before registries of a new day are loaded: yesterday's session is cleared by itself when its report was
+// sent; otherwise the storekeeper sends it with one tap (or goes on anyway, hold 2 s). Resolves true = go on.
+let newDayRun = null, newDayForce = null;
+function newDayGuard(incomingDates) {
+  if (newDayRun) return newDayRun.then(() => newDayGuard(incomingDates));
+  if (!sessionIsOld(incomingDates)) return Promise.resolve(true);
+  const sent = LS.get('tgSent', null);
+  if (!state.scans.some(s => !s.early) || (sent && sent.sig === scansSignature())) { clearSessionNow(true); return Promise.resolve(true); }
+  newDayRun = new Promise(resolve => {
+    const m = document.getElementById('modal-newday');
+    const btn = document.getElementById('btn-newday-send');
+    const label = '✈️ Надіслати звіт і завантажити';
+    const done = ok => { m.classList.remove('show'); newDayForce = null; resolve(ok); };
+    document.getElementById('newday-text').textContent = '⚠ Звіт за ' + sessionDay().slice(0, 5) + ' не надіслано';
+    btn.disabled = false; btn.textContent = label;
+    btn.onclick = async () => {
+      btn.disabled = true; btn.textContent = '⏳ Відправляю звіт…';
+      const ok = await runTelegram(false);
+      if (ok) { clearSessionNow(true); done(true); }
+      else { btn.disabled = false; btn.textContent = label; }
+    };
+    document.getElementById('btn-newday-cancel').onclick = () => { done(false); toast('Імпорт скасовано'); };
+    newDayForce = () => { clearSessionNow(true); done(true); };
+    m.classList.add('show');
+  }).finally(() => { newDayRun = null; });
+  return newDayRun;
 }
 
 
@@ -3578,8 +3641,9 @@ function showDriveCheck(items) {
     + '<button class="btn btn-primary" style="flex:2" id="dc-ok"' + (plan.length ? '' : ' disabled') + '>Підтвердити (' + plan.length + ')</button>'
     + '</div></div>';
   m.querySelector('#dc-cancel').onclick = () => { m.classList.remove('show'); toast('Імпорт скасовано'); };
-  m.querySelector('#dc-ok').onclick = () => {
+  m.querySelector('#dc-ok').onclick = async () => {
     m.classList.remove('show');
+    if (!(await newDayGuard(plan.map(p => p.item.fileDate)))) return;   // V5.37
     let orders = 0, places = 0;
     plan.forEach(p => {
       const r = applyRecords(p.item.records, p.wh, p.item.fileName, p.item.fileDate, { silent: true });
@@ -3587,6 +3651,7 @@ function showDriveCheck(items) {
     });
     toast('✅ Завантажено складів: ' + plan.length + ' · ' + orders + ' замовлень');
     earlySync();   // V5.26
+    if (!registryDateProblems().length) showPage('scan');   // V5.37: registries are right → straight to scanning
   };
   m.classList.add('show');
 }
@@ -3841,7 +3906,7 @@ function shortagesForUpload(today) {
 // Evening (called from exportToTelegram): off-registry parcels, today's shortages, delivered old shortages
 async function earlyUpload() {
   // V5.31: rows are kept in the outbox even when the phone is not configured yet
-  const today = fmtDMY(new Date());
+  const today = sessionDay();   // V5.37: the day of the scans (also when the report goes next morning)
   const short = clientsWithShortage();
   const groups = {};
   state.scans.forEach(s => {
@@ -3979,7 +4044,7 @@ function scanLogRow(s) {
   return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : s.late ? 'Довезено, недостача ' + s.late : scanEditsText(s) };
 }
 function buildCombinedReportBlob() {
-  const date = new Date().toLocaleDateString('uk-UA');
+  const date = sessionDay();   // V5.37 (was today's date)
   const wb = XLSX.utils.book_new();
   const lines = [];
   const logRows = [];
@@ -4012,7 +4077,7 @@ function buildCombinedReportBlob() {
 }
 
 function buildNotificationBlob() {
-  const date = new Date().toLocaleDateString('uk-UA');
+  const date = sessionDay();   // V5.37
 
   // Only clients with УЖГОРОД СКЛАД AND at least one scanned order
   const scannedOrders = new Set(state.scans.filter(s => !s.early).map(s => s.order_number));   // V5.26: early parcels were already handed over
@@ -4479,6 +4544,9 @@ checkDateConsistency();
 setupHoldButton(document.getElementById('btn-clear-session'), 2000, clearSession);
 setupHoldButton(document.getElementById('btn-clear-force'), 2000, clearSessionNow);
 setupHoldButton(document.getElementById('btn-gate-force'), 2000, regGateForce);
+setupHoldButton(document.getElementById('btn-newday-force'), 2000, () => newDayForce && newDayForce());   // V5.37
+// V5.37: today's registries are loaded → the app opens straight on the scanner (camera on)
+if (Object.values(state.registry).some(r => r.length) && !registryDateProblems().length) showPage('scan');
 if (Object.values(state.registry).some(r => r.length)) setTimeout(earlySync, 3000);   // V5.29
 setTimeout(tgPendingRetry, 6000);   // V5.35: a background report that did not go through
 </script>
