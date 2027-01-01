@@ -1244,7 +1244,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.38';
+const APP_VERSION = 'V5.39';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -1436,7 +1436,7 @@ function importExcel(file) {
       if (reg.error) { toast('❌ ' + reg.error + ': ' + file.name); return; }
       newDayReminder().then(go => {   // V5.38
         if (!go) return;
-        const after = () => { const moved = relinkScans(); if (moved) toast('🔗 Перенесено сканів: ' + moved); earlySync(); };
+        const after = () => { const moved = relinkScans(); if (moved) toast('🔗 Перенесено сканів: ' + moved); LS.set('loadedPending', Date.now()); earlySync(); };
         if (reg.whId) { applyRecords(reg.records, reg.whId, file.name, reg.fileDate); after(); }
         else askWarehouse(file.name).then(w => { if (w) { applyRecords(reg.records, w, file.name, reg.fileDate); after(); } else toast('⚠️ Скасовано: ' + file.name); });
       });
@@ -3378,7 +3378,7 @@ function newDayReminder() {
 // (wrong-date registries replaced by the right ones, a missing warehouse added): warehouse, client and
 // expected places come from the registry, partial numbers S......1234 by the last 4 digits + client.
 // A scan whose order is in its own warehouse's registry, or in no registry at all, stays as it is.
-// Its «очікує» row in the sheet (sent with an earlier report) is closed.
+// Its «поза реєстром» row in the sheet (sent with an earlier report) is closed.
 function relinkScans() {
   const idx = new Map();
   Object.entries(state.registry).forEach(([wh, rows]) => rows.forEach(r => { if (!idx.has(r.order_number)) idx.set(r.order_number, { r, wh }); }));
@@ -3681,6 +3681,7 @@ function showDriveCheck(items) {
     });
     const moved = relinkScans();   // V5.38
     toast('✅ Завантажено складів: ' + plan.length + ' · ' + orders + ' замовлень' + (moved ? ' · перенесено сканів: ' + moved : ''));
+    LS.set('loadedPending', Date.now());   // V5.39: the next sync tells the server which registries are on the phone
     earlySync();   // V5.26
     if (!registryDateProblems().length) showPage('scan');   // V5.37: registries are right → straight to scanning
   };
@@ -3818,7 +3819,7 @@ function selectClientFromBook(c) {
 // ======================== ОТРИМАНО РАНІШЕ / ДОВЕЗЕНО ПІЗНІШЕ ========================
 // The worker sees nothing of this; everything goes through the Google Sheet «Отримано раніше».
 // V5.26  early parcels: a parcel arrives before its registry →
-//   evening: off-registry parcels go to the sheet («очікує» / «вирівнювання»);
+//   evening: off-registry parcels go to the sheet («поза реєстром» / «вирівнювання»; before V5.39 «очікує»);
 //   morning: rows found in the new registries are counted as received ("Отримано 26.11") and closed.
 // V5.32  late parcels: a registry order does not arrive →
 //   evening: the shortage goes to the sheet («недостача»);
@@ -3827,6 +3828,9 @@ function selectClientFromBook(c) {
 //   evening: the sheet row becomes «довезено» (or keeps the places still missing).
 // V5.32  partial numbers "S......1234" (label read without the QR) are matched by the last 4 digits + client.
 // Without internet nothing breaks: unsent rows and closes wait in local outboxes and go out next time.
+// V5.39: «очікує» is called «поза реєстром» now (the server renames old rows; an old name still counts)
+const OFFREG_STATUS = 'поза реєстром';
+function isOffRegStatus(st) { return st === OFFREG_STATUS || st === 'очікує' || st === 'вирівнювання'; }
 function earlyLabel(ord) {
   const s = state.scans.find(x => x.order_number === ord && x.early);
   return s ? 'Отримано ' + s.early.slice(0, 5) : '';
@@ -3895,7 +3899,7 @@ async function earlyOutboxFlush() {
   }
 }
 // V5.29: a client who has a shortage in the registry → his off-registry boxes most likely ARE that order
-// under old numbers (orders merged in NAV). Such rows go to the sheet as «вирівнювання», not «очікує».
+// under old numbers (orders merged in NAV). Such rows go to the sheet as «вирівнювання», not «поза реєстром».
 function clientsWithShortage() {
   const norm = n => String(n || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const set = new Set();
@@ -3945,7 +3949,7 @@ async function earlyUpload() {
     const date = fmtDMY(new Date(s.timestamp));
     const key = date + '|' + s.order_number;
     if (!groups[key]) groups[key] = { key, date, order: s.order_number, wh: getWhName(s.warehouse), client: reportClientName(s.client_name),
-      status: short.has(s.client_name) ? 'вирівнювання' : 'очікує', data: [] };
+      status: short.has(s.client_name) ? 'вирівнювання' : OFFREG_STATUS, data: [] };
     groups[key].data.push({ place: s.place || null, total: s.total || null, rawQR: s.rawQR || '', paCode: s.paCode || '' });
   });
   const box = LS.get('earlyOutbox') || {};
@@ -3980,13 +3984,22 @@ async function earlyUpload() {
 // Morning: after registries are loaded. Also runs when the app opens.
 // V5.29: the sheet returns the last 14 days of rows, closed ones too, so the mark "Отримано …" comes back
 // after the registries are re-loaded (it lives only in the phone's scans).
-let earlySyncBusy = false;
+let earlySyncBusy = false, earlySyncAgain = false;
+// V5.39: the registries now on the phone (sent once after every load: the server turns older registries that
+// were never received into shortages, so their goods arriving late are known)
+function loadedRegistries() {
+  return state.warehouses.filter(w => (state.registry[w.id] || []).length && state.registryDates[w.id])
+    .map(w => ({ wh: w.name, date: state.registryDates[w.id] }));
+}
 async function earlySync() {
-  if (!getCfg() || earlySyncBusy || !navigator.onLine) return;
+  if (!getCfg() || !navigator.onLine) return;
+  if (earlySyncBusy) { earlySyncAgain = true; return; }   // V5.39: a load during a sync is synced right after it
   earlySyncBusy = true;
   try {
     await earlyOutboxFlush();
-    const d = await api('early_list', { late: 1 });   // V5.32: with the shortage rows
+    const pend = LS.get('loadedPending'), loaded = pend ? loadedRegistries() : [];
+    const d = await api('early_list', loaded.length ? { late: 1, loaded } : { late: 1 });   // V5.32: with the shortage rows
+    if (pend && LS.get('loadedPending') === pend && d.auto !== -1) LS.del('loadedPending');   // -1: the server was busy, ask again
     const rows = d.rows || [];
 
     // 1) V5.32: open shortages of earlier days → orders the scanner knows today
@@ -4010,7 +4023,7 @@ async function earlySync() {
     // scanner knew of the shortage, e.g. no internet): the shortage is delivered on that day, the row is closed
     let healed = 0;
     rows.forEach(row => {
-      if (/\|N$/.test(row.key) || (row.status !== 'очікує' && row.status !== 'вирівнювання')) return;
+      if (/\|N$/.test(row.key) || !isOffRegStatus(row.status)) return;
       const l = late[row.order] || (isPartialOrder(row.order) ? matchPartialLate(late, row.order.slice(-4), row.client) : null);
       if (!l || dmyKey(row.date) <= dmyKey(l.short) || (Number(row.places) || 1) < l.expected_places) return;
       queueClose(l.keys, 'довезено', row.date);
@@ -4055,8 +4068,80 @@ async function earlySync() {
     console.warn('Early sheet sync failed', e);
   } finally {
     earlySyncBusy = false;
+    if (earlySyncAgain) { earlySyncAgain = false; setTimeout(earlySync, 50); }
+  }
+  historyFlush();   // V5.39: results of a report that did not reach the server yet
+}
+
+// ======================== ІСТОРІЯ ЗАМОВЛЕНЬ (V5.39) ========================
+// With every report the day's results go to the server's «Історія замовлень»: each order of the registries on
+// the phone (received, short, over, early, late deliveries) and each off-registry parcel, with its scan times.
+// Kept in an outbox until the server has it (no internet → next sync). Nothing changes for the storekeeper.
+function historyState(i, inBalance) {
+  if (i.late) return /^Довезено/.test(i.status) ? 'довезено' : 'недостача';
+  if (!i.inReg) return inBalance ? 'вирівнювання' : OFFREG_STATUS;
+  if (inBalance) return 'вирівнювання';
+  if (i.status === 'OK') return 'отримано';
+  if (/^Отримано /.test(i.status)) return 'отримано раніше';
+  return i.status === 'Надлишок' ? 'надлишок' : 'недостача';
+}
+function historyPayload() {
+  const day = sessionDay(), regs = [], items = [];
+  state.warehouses.forEach(w => {
+    const rows = state.registry[w.id] || [];
+    const scanMap = buildScanMap(w.id);
+    const allOrders = new Set([...rows.map(r => r.order_number), ...Object.keys(scanMap)]);
+    if (!allOrders.size) return;
+    const regDate = state.registryDates[w.id] || '';
+    if (rows.length && regDate) regs.push({ wh: w.name, date: regDate, n: rows.length });
+    const its = reportItems(rows, scanMap, allOrders, w.type === 'center');
+    const inBalance = new Set();
+    groupReportItems(its).balance.forEach(b => b.items.forEach(i => inBalance.add(i.order)));
+    its.forEach(i => {
+      const sc = state.scans.filter(s => s.order_number === i.order && s.warehouse === w.id);
+      const early = sc.filter(s => s.early);
+      let reg = i.inReg && !i.late ? regDate : '';
+      if (i.late) { const l = state.late && state.late[i.order]; reg = (l && l.rows && l.rows[0] && l.rows[0].data && l.rows[0].data.regDate) || ''; }
+      const real = sc.filter(s => !s.early);   // early parcels' synthetic scans are counted by earlyN
+      items.push({ wh: w.name, reg, order: i.order, client: i.client, exp: i.exp, got: real.length, st: historyState(i, inBalance.has(i.order)),
+        late: i.late || undefined, ts: real.map(s => s.timestamp),
+        early: early.length ? early[0].early : undefined, earlyN: early.length || undefined });
+    });
+  });
+  return { day, regs, items };
+}
+function historyQueue() {
+  try {
+    const p = historyPayload();
+    if (!p.items.length) return;
+    const box = LS.get('histBox') || {};
+    box[p.day] = p;
+    Object.keys(box).sort((a, b) => dmyKey(b).localeCompare(dmyKey(a))).slice(3).forEach(k => delete box[k]);   // the last 3 days at most
+    LS.set('histBox', box);
+  } catch (e) { console.warn('History: payload', e); }
+}
+let histBusy = false, histAgain = false;
+async function historyFlush() {
+  if (!navigator.onLine || !getCfg()) return;
+  if (histBusy) { histAgain = true; return; }   // a newer report while sending: it goes right after
+  const box = LS.get('histBox') || {};
+  if (!Object.keys(box).length) return;
+  histBusy = true;
+  try {
+    for (const [day, p] of Object.entries(box)) {
+      await api('history', p);
+      const now = LS.get('histBox') || {};
+      if (JSON.stringify(now[day]) === JSON.stringify(p)) { delete now[day]; LS.set('histBox', now); }
+    }
+  } catch (e) {
+    if (e && e.code === 'unknown action') LS.del('histBox');   // the server is older than V5.33
+    else console.warn('History: not sent', e);
+  } finally {
+    histBusy = false;
+    if (histAgain) { histAgain = false; setTimeout(historyFlush, 50); }
   }
 }
+window.addEventListener('online', () => setTimeout(historyFlush, 4000));
 
 // ======================== TELEGRAM ========================
 // V5.31: the bot token lives only on the server
@@ -4174,6 +4259,7 @@ async function exportToTelegram(opts) {
   }
   if (sent > 0 && !errors) { markTelegramSent(); LS.del('tgPending'); }
   await earlyUpload();   // V5.26: off-registry parcels → «Отримано раніше»
+  historyQueue(); historyFlush();   // V5.39: the day's results → «Історія замовлень» (in the background)
 
   // Send notification list
   const notif = buildNotificationBlob();
