@@ -1244,7 +1244,7 @@ const LS = {
 // Токен Telegram-бота, папка Drive і таблиця «Отримано раніше» доступні лише серверу.
 // ================================================================
 
-const APP_VERSION = 'V5.39';
+const APP_VERSION = 'V5.40';
 
 // V5.25: warehouses and their codes as NAV prints them in row 8 of the registry
 const DEFAULT_WAREHOUSES = [
@@ -4075,7 +4075,8 @@ async function earlySync() {
 
 // ======================== ІСТОРІЯ ЗАМОВЛЕНЬ (V5.39) ========================
 // With every report the day's results go to the server's «Історія замовлень»: each order of the registries on
-// the phone (received, short, over, early, late deliveries) and each off-registry parcel, with its scan times.
+// the phone (received, short, over, early, late deliveries) and each off-registry parcel, with its scan times
+// (V5.40: and which scans were entered by hand and their «Зміни», as in the scan log).
 // Kept in an outbox until the server has it (no internet → next sync). Nothing changes for the storekeeper.
 function historyState(i, inBalance) {
   if (i.late) return /^Довезено/.test(i.status) ? 'довезено' : 'недостача';
@@ -4103,9 +4104,12 @@ function historyPayload() {
       let reg = i.inReg && !i.late ? regDate : '';
       if (i.late) { const l = state.late && state.late[i.order]; reg = (l && l.rows && l.rows[0] && l.rows[0].data && l.rows[0].data.regDate) || ''; }
       const real = sc.filter(s => !s.early);   // early parcels' synthetic scans are counted by earlyN
+      const notes = [...new Set(sc.map(scanChangesText).filter(Boolean))];   // V5.40: «Вручну» / «Зміни» as in the scan log
+      const mts = real.filter(s => s.manual).map(s => s.timestamp);
       items.push({ wh: w.name, reg, order: i.order, client: i.client, exp: i.exp, got: real.length, st: historyState(i, inBalance.has(i.order)),
         late: i.late || undefined, ts: real.map(s => s.timestamp),
-        early: early.length ? early[0].early : undefined, earlyN: early.length || undefined });
+        early: early.length ? early[0].early : undefined, earlyN: early.length || undefined,
+        mts: mts.length ? mts : undefined, notes: notes.length ? notes : undefined });
     });
   });
   return { day, regs, items };
@@ -4152,12 +4156,16 @@ async function sendToTelegram(blob, filename, caption) {
 // V5.30: ONE file for Telegram. Each warehouse is its own tab (Київ1, Центр, Львів1 … in the
 // warehouse list order), so printing "the whole workbook" starts every warehouse on a new sheet of paper.
 // The scan log of all warehouses is one hidden tab at the end (hidden tabs are not printed).
+// the «Зміни» column of the scan log (V5.40: also sent to the history)
+function scanChangesText(s) {
+  return s.early ? 'Отримано раніше, ' + s.early : s.late ? 'Довезено, недостача ' + s.late : scanEditsText(s);
+}
 function scanLogRow(s) {
   let place = '—';
   if (s.paCode) place = s.paCode;
   else if (s.rawQR) { const pa = s.rawQR.match(/QR-([A-Z]{2}\d+|\d{5,})-QR-/i); if (pa) place = pa[1]; else if (s.place) place = s.place + '/' + (s.total || '?'); }
   else if (s.place) place = s.place + '/' + (s.total || '?');
-  return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': s.early ? 'Отримано раніше, ' + s.early : s.late ? 'Довезено, недостача ' + s.late : scanEditsText(s) };
+  return { 'Склад': getWhName(s.warehouse), 'Час': new Date(s.timestamp).toLocaleString('uk-UA'), 'Клієнт': s.client_name || '—', '№ замовлення': fmtOrder(s.order_number), 'Місце': place, 'Вручну': s.manual ? 'Так' : '', 'Зміни': scanChangesText(s) };
 }
 function buildCombinedReportBlob() {
   const date = sessionDay();   // V5.37 (was today's date)
